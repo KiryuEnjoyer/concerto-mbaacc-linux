@@ -1,32 +1,29 @@
-from winpty import PtyProcess  # pywinpty
-from datetime import datetime
+import sys
+import os
 import re
 import time
+import ctypes
+import signal
 import subprocess
 import threading
-from config import *
-#stats
-import ctypes
-from ctypes.wintypes import *
-import presence
-import sys
-import os, os.path
+import logging
+
+from pathlib import Path
+from datetime import datetime
 from functools import partial
 
-from kivy.clock import Clock
+import psutil
 
+from config import *
+#import presence
+
+from kivy.clock import Clock
 from ui.lang import *
+
+from ptyprocess import PtyProcess
 
 #stats constants
 STRLEN = 1
-PROCESS_VM_READ = 0x0010
-k32 = ctypes.WinDLL('kernel32')
-k32.OpenProcess.argtypes = DWORD, BOOL, DWORD
-k32.OpenProcess.restype = HANDLE
-k32.ReadProcessMemory.argtypes = HANDLE,LPVOID,LPVOID,ctypes.c_size_t,ctypes.POINTER(ctypes.c_size_t)
-k32.ReadProcessMemory.restype = BOOL
-buf = ctypes.create_string_buffer(STRLEN)
-s = ctypes.c_size_t()
 
 # Character associations
 CHARACTER = {
@@ -199,10 +196,18 @@ class loghelper():
     timestampStr = 'Concerto_' + \
         dateTimeObj.strftime("%d-%b-%Y-%H-%M-%S") + '.txt'
 
+    # def write(self, s):
+    #     if not os.path.isdir(PATH + 'concerto-logs'):
+    #         os.mkdir(PATH + 'concerto-logs')
+    #     with open(PATH + 'concerto-logs\\' + self.timestampStr, encoding='utf-8', mode='a') as log:
+    #         log.write(s)
     def write(self, s):
-        if not os.path.isdir(PATH + 'concerto-logs'):
-            os.mkdir(PATH + 'concerto-logs')
-        with open(PATH + 'concerto-logs\\' + self.timestampStr, encoding='utf-8', mode='a') as log:
+        log_dir = Path(PATH) / 'concerto-logs'
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        log_file = log_dir / self.timestampStr
+
+        with open(log_file, encoding='utf-8', mode='a') as log:
             log.write(s)
 
 logger = loghelper()
@@ -232,7 +237,58 @@ def increment_score_file(player_num: int):
         file.write(str(score))
         file.close()
 
+# Class for reading memory on linux using libc instead of windows specific calls
+class IOVec(ctypes.Structure):
+    _fields_ = [
+        ("iov_base", ctypes.c_void_p),
+        ("iov_len", ctypes.c_size_t)
+    ]
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+libc.process_vm_readv.argtypes = [
+    ctypes.c_int,
+    ctypes.POINTER(IOVec),
+    ctypes.c_ulong,
+    ctypes.POINTER(IOVec),
+    ctypes.c_ulong,
+    ctypes.c_ulong
+]
+
+libc.process_vm_readv.restype = ctypes.c_ssize_t
+
+
+def linux_read_memory(pid, address, size=1):
+    buffer = ctypes.create_string_buffer(size)
+
+    local = IOVec(
+        ctypes.cast(buffer, ctypes.c_void_p),
+        size
+    )
+
+    remote = IOVec(
+        ctypes.c_void_p(address),
+        size
+    )
+
+    result = libc.process_vm_readv(
+        pid,
+        ctypes.byref(local),
+        1,
+        ctypes.byref(remote),
+        1,
+        0
+    )
+
+    if result != size:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+    return int.from_bytes(buffer.raw, "little")
+
+
 class Caster():
+    import shlex
 
     def __init__(self, CApp):
         self.app = CApp
@@ -247,6 +303,20 @@ class Caster():
         self.startup = False #True when waiting for MBAA.exe to start in offline
         self.stats = {} #dict of information we can read from memory
         self.pid = None #PID of MBAA.exe
+
+    #Linux Helper for creating caster process    
+    def spawn_caster(self, *args):
+        executable = app_config['settings']['caster_exe'].strip()
+
+        command = shlex.split(executable)
+
+        # Automatically launch Windows executables through Wine.
+        if command[0].lower().endswith(".exe"):
+            command.insert(0, "wine")
+
+        command.extend(map(str, args))
+
+        return PtyProcess.spawn(command)
 
     def validate_read(self, con):
         if "rollback:" in con or "rolback:" in con:
@@ -278,7 +348,7 @@ class Caster():
         self.kill_caster()
         self.app.offline_mode = None
         try:
-            self.aproc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            self.aproc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None 
@@ -357,7 +427,11 @@ class Caster():
         self.kill_caster()
         self.app.offline_mode = None
         try:
-            self.aproc = PtyProcess.spawn('%s -n %s %s' % (app_config['settings']['caster_exe'].strip(),"-t" if mode == "Training" else "",port))
+            self.aproc = self.spawn_caster(
+                "-n",
+                *([] if mode != "Training" else ["-t"]),
+                port
+            )
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None       
@@ -428,7 +502,7 @@ class Caster():
         self.kill_caster()
         self.app.offline_mode = None
         try:
-            self.aproc = PtyProcess.spawn('%s -n %s' % (app_config['settings']['caster_exe'].strip(),ip)) 
+            self.aproc = self.spawn_caster("-n", ip)
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None  
@@ -583,7 +657,7 @@ class Caster():
         self.kill_caster()
         self.startup = True
         try:
-            proc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            proc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None
@@ -604,7 +678,7 @@ class Caster():
     def host_training(self,sc,*args):
         self.startup = True
         try:
-            proc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            proc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None
@@ -630,7 +704,7 @@ class Caster():
             reset_score_file(1)
             reset_score_file(2)
         try:
-            proc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            proc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None
@@ -650,7 +724,7 @@ class Caster():
         self.kill_caster()
         self.startup = True
         try:
-            proc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            proc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None
@@ -670,7 +744,7 @@ class Caster():
         self.kill_caster()
         self.startup = True
         try:
-            proc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            proc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None
@@ -695,7 +769,7 @@ class Caster():
             reset_score_file(1)
             reset_score_file(2)
         try:
-            proc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            proc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None
@@ -720,7 +794,7 @@ class Caster():
             reset_score_file(1)
             reset_score_file(2)
         try:
-            proc = PtyProcess.spawn(app_config['settings']['caster_exe'].strip())
+            proc = self.spawn_caster
         except FileNotFoundError:
             sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
             return None
@@ -762,45 +836,101 @@ class Caster():
         else:
             return False
 
-    def flag_offline(self,sc,stats=True): #stats tells us whether or not to pull info from the game
+    # def flag_offline(self,sc,stats=True): #stats tells us whether or not to pull info from the game
+    #     while True:
+    #         cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
+    #         task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
+    #         try:
+    #             task_data.replace("\"", "").split(",")[1]
+    #         except IndexError:
+    #             pass
+    #         else:
+    #             if self.offline is False:
+    #                 self.startup = False
+    #                 self.offline = True
+    #                 if stats is True:
+    #                     threading.Thread(target=self.update_stats,daemon=True).start()
+    #                 break
+    #         if self.aproc != None:
+    #             if self.aproc.isalive() is False:
+    #                 break
+    #         else:
+    #             break
+    #     sc.dismiss_active_pop()
+
+    #Linux version of flag offline
+    def flag_offline(self, sc, stats=True):
         while True:
-            cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
-            task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
-            try:
-                task_data.replace("\"", "").split(",")[1]
-            except IndexError:
-                pass
-            else:
+            pid = self.find_game_pid()
+
+            if pid is not None:
                 if self.offline is False:
                     self.startup = False
                     self.offline = True
+
                     if stats is True:
-                        threading.Thread(target=self.update_stats,daemon=True).start()
-                    break
-            if self.aproc != None:
-                if self.aproc.isalive() is False:
-                    break
-            else:
+                        self.pid = pid
+                        threading.Thread(
+                            target=self.update_stats,
+                            daemon=True
+                        ).start()
+
                 break
+
+            if self.aproc is None or not self.aproc.isalive():
+                break
+
+            time.sleep(0.1)
+
         sc.dismiss_active_pop()
 
-    def find_pid(self):
-        if self.pid == None:
-            cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
-            task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
+    # def find_pid(self):
+    #     if self.pid == None:
+    #         cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
+    #         task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
+    #         try:
+    #             pid = task_data.replace("\"", "").split(",")[1]
+    #         except IndexError:
+    #             return False
+    #         else:
+    #             try:
+    #                 self.pid = k32.OpenProcess(PROCESS_VM_READ, 0, int(pid))
+    #             except ValueError:
+    #                 return False
+    #             else:
+    #                 return True 
+    #     else:
+    #         return True
+
+    #Linux version of pid finding
+    def find_game_pid(self):
+        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
             try:
-                pid = task_data.replace("\"", "").split(",")[1]
-            except IndexError:
-                return False
-            else:
-                try:
-                    self.pid = k32.OpenProcess(PROCESS_VM_READ, 0, int(pid))
-                except ValueError:
-                    return False
-                else:
-                    return True 
-        else:
-            return True
+                name = (proc.info['name'] or '').lower()
+                cmdline = proc.info['cmdline'] or []
+
+                if name == 'mbaa.exe' or any(
+                    'mbaa.exe' in arg.lower()
+                    for arg in cmdline
+                ):
+                    return proc.info['pid']
+
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+        return None
+    
+    #This is just here to redirect pid calls
+    def find_pid(self):
+        if self.pid is not None:
+            if psutil.pid_exists(self.pid):
+                return True
+
+            self.pid = None
+
+        self.pid = self.find_game_pid()
+
+        return self.pid is not None
     
     def update_stats(self,once=False,wins=0):
         # Used to update presence only on state change 
@@ -809,7 +939,8 @@ class Caster():
         p2wins = 0
         p1_set_wins = 0
         p2_set_wins = 0
-        replay_count = len(os.listdir(os.getcwd() + '\ReplayVS')) #to check for set limit conditions
+        replay_dir = Path.cwd() / 'ReplayVS'
+        replay_count = len(list(replay_dir.iterdir())) if replay_dir.exists() else 0 #to check for set limit conditions
         menu_value = None #set to menucount addr when entering retry screen 
         while True:
             if self.aproc is None:
@@ -917,21 +1048,43 @@ class Caster():
             else:
                 time.sleep(0.5)
 
-    def read_memory(self,addr):
+    # def read_memory(self,addr):
+    #     try:
+    #         if self.find_pid():
+    #             if k32.ReadProcessMemory(self.pid, addr, buf, STRLEN, ctypes.byref(s)):
+    #                 return int.from_bytes(buf.raw, "big")
+    #         else:
+    #             return None
+    #     except:
+    #         logging.warning('READ MEMORY: %s' % sys.exc_info()[0])
+    #         return None
+
+    def read_memory(self, addr):
         try:
-            if self.find_pid():
-                if k32.ReadProcessMemory(self.pid, addr, buf, STRLEN, ctypes.byref(s)):
-                    return int.from_bytes(buf.raw, "big")
-            else:
+            if not self.find_pid():
                 return None
-        except:
-            logging.warning('READ MEMORY: %s' % sys.exc_info()[0])
+
+            return linux_read_memory(self.pid, addr)
+
+        except Exception as e:
+            logging.warning('READ MEMORY: %s', e)
             return None
         
+    # def kill_host_training(self):
+    #     subprocess.run('taskkill /f /im MBAA.exe', shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    #     #if self.tproc != None:
+    #     #    del self.tproc
+    #     self.tproc = None
+
     def kill_host_training(self):
-        subprocess.run('taskkill /f /im MBAA.exe', shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        #if self.tproc != None:
-        #    del self.tproc
+        pid = self.find_game_pid()
+
+        if pid is not None:
+            try:
+                psutil.Process(pid).kill()
+            except psutil.NoSuchProcess:
+                pass
+
         self.tproc = None
 
     def kill_caster(self):
@@ -939,9 +1092,14 @@ class Caster():
         self.rs = -1
         self.ds = -1
         killed = False
-        if self.aproc != None:
-            subprocess.run('taskkill /f /im %s' % app_config['settings']['caster_exe'].strip(), shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        
+        if self.aproc is not None:
+            try:
+                self.aproc.terminate(force=True)
+            except Exception as e:
+                logging.warning("Failed to terminate CCCaster: %s", e)
             killed = True
+
         self.aproc = None
         self.startup = False
         self.offline = False

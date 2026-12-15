@@ -6,12 +6,20 @@ import requests
 import time
 import threading
 import subprocess
-import winreg
+
+#Linux replacement for winreg
+#import winreg
+import os
+from pathlib import Path
+
 import ui.lang
 import urllib.parse
+
+# TODO Fix Rich presence
 # Utility scripts
 # Discord Rich Presence
-import presence
+#import presence
+
 # Melty Blood CCCaster
 from mbaacc import Caster
 # Kivy
@@ -65,21 +73,52 @@ class Concerto(App):
         #necessary file sanity checks
         e = []
 
-        # Register concerto:// url protocol handler
+        # Register concerto:// URL protocol handler
         try:
-            key = winreg.CreateKey(winreg.HKEY_CLASSES_ROOT, 'concerto')
-            winreg.SetValueEx(key, '', 0, winreg.REG_SZ, 'URL:Concerto Protocol')
-            winreg.SetValueEx(key, 'URL Protocol', 0, winreg.REG_SZ, '')
-            winreg.SetValueEx(winreg.CreateKey(key, 'DefaultIcon'), '', 0, winreg.REG_SZ, 'concerto.exe,0')
-            winreg.SetValueEx(winreg.CreateKey(key, 'shell\\open\\command'), '', 0, winreg.REG_SZ, '"' + sys.argv[0] + '" "%1"')
-            if key:
-                winreg.CloseKey(key)
-        except:
-            try:
-                winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, 'concerto')
-            except:
-                self.MainScreen.ids['welcome'].text = ui.lang.localize('TIP_CONCERTO_INVITES')
-                logging.warning('Concerto: please start as admin once to add concerto protocol handler')
+            applications_dir = Path.home() / ".local/share/applications"
+            applications_dir.mkdir(parents=True, exist_ok=True)
+
+            desktop_file = applications_dir / "concerto.desktop"
+
+            # PyInstaller executable path
+            executable = Path(sys.executable).resolve()
+
+            # Escape paths for the Desktop Entry specification
+            def desktop_escape(value):
+                return (
+                    str(value)
+                    .replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("`", "\\`")
+                    .replace("$", "\\$")
+                )
+
+            desktop_content = f"""[Desktop Entry]
+                Name=Concerto
+                Comment=Concerto MBAACC Launcher
+                Type=Application
+                Exec="{desktop_escape(executable)}" %u
+                Terminal=false
+                Categories=Game;
+                MimeType=x-scheme-handler/concerto;
+                """
+
+            desktop_file.write_text(desktop_content)
+
+            subprocess.run(
+                [
+                    "xdg-mime",
+                    "default",
+                    "concerto.desktop",
+                    "x-scheme-handler/concerto"
+                ],
+                check=True
+            )
+
+        except Exception as e:
+            self.MainScreen.ids['welcome'].text = ui.lang.localize('TIP_CONCERTO_INVITES')
+            logging.warning(f'Concerto: failed to register concerto protocol handler: {e}')
+
 
         logging.warning('Concerto: argv is %s' % sys.argv[0])
         s = PATH
@@ -99,11 +138,14 @@ class Concerto(App):
                 self.sound.muted = True
             else:
                 self.sound.cut_bgm()
-            if app_config['settings']['discord'] == '1':
-                self.discord = True
-                # Connect discord rich presence
-                presence.connect()
-                presence.menu()
+            
+            # TODO Fix Discord Rich Presence
+            # if app_config['settings']['discord'] == '1':
+            #     self.discord = True
+            #     # Connect discord rich presence
+            #     presence.connect()
+            #     presence.menu()
+
             self.sound.mute_alerts = app_config['settings']['mute_alerts'] == '1'
             self.player_name = caster_config['settings']['displayName']
         # Execute launch params

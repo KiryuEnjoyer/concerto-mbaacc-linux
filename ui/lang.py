@@ -1,9 +1,9 @@
 import logging, json, sys, os
 
 if hasattr(sys, '_MEIPASS'):
-    LOC_STRINGS = json.load(open(os.path.join(sys._MEIPASS,'ui\\strings.json'),encoding='utf-8'))
+    LOC_STRINGS = json.load(open(os.path.join(sys._MEIPASS,'./ui/strings.json'),encoding='utf-8'))
 else:
-    LOC_STRINGS = json.load(open('ui\\strings.json',encoding='utf-8'))
+    LOC_STRINGS = json.load(open('./ui/strings.json',encoding='utf-8'))
 
 #TODO LOC_STRINGS
 #Map Option combo boxes to localized choices, including online menu

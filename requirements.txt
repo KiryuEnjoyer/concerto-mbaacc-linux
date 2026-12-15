@@ -1,5 +1,1 @@
-pywinpty
 kivy[base]
-pyinstaller
-pyperclip
-pypresence
