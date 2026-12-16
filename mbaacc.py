@@ -20,7 +20,12 @@ from config import *
 from kivy.clock import Clock
 from ui.lang import *
 
-from ptyprocess import PtyProcess
+import shlex
+import shutil
+from ptyprocess import PtyProcessUnicode
+
+import select
+import errno
 
 #stats constants
 STRLEN = 1
@@ -91,7 +96,7 @@ error_strings = [
     'Couldn\'t find MBAA.exe!',
     'Timed out!',
     'Network delay greater than limit',
-    'Incompatible cccaster\hook.dll!',
+    r'Incompatible cccaster\hook.dll!',
     'Latest version is',
     'Update?',
     'Incompatible host version',
@@ -280,15 +285,16 @@ def linux_read_memory(pid, address, size=1):
         0
     )
 
-    if result != size:
+    if result < 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
+    if result != size:
+        raise OSError(errno.EIO, "Incomplete game memory read")
 
     return int.from_bytes(buffer.raw, "little")
 
 
 class Caster():
-    import shlex
 
     def __init__(self, CApp):
         self.app = CApp
@@ -303,20 +309,165 @@ class Caster():
         self.startup = False #True when waiting for MBAA.exe to start in offline
         self.stats = {} #dict of information we can read from memory
         self.pid = None #PID of MBAA.exe
+        self._drain_lock = threading.Lock()
+        self._draining = set()
+        self._training_lock = threading.Lock()
+        self._training_cancel = threading.Event()
+        self._training_pending = False
+        self._stats_lock = threading.Lock()
+        self._stats_proc = None
+        self._netplay_wins = 0
+        self._frames_lock = threading.Lock()
+        self._memory_failure = None
+        self._memory_retry_at = 0.0
 
-    #Linux Helper for creating caster process    
+    def drain_caster_output(self, proc):
+        """Drain remaining Wine/CCCaster output after menu automation ends."""
+        logging.info("Started CCCaster output reader (PID %s)", proc.pid)
+        try:
+            # Do not drop output just because the original Wine process exits.
+            # A child may still hold the PTY open; stop on EOF or after the
+            # tracked process is no longer active and there is nothing to read.
+            while True:
+                ready, _, _ = select.select([proc.fileno()], [], [], 0.5)
+                if not ready:
+                    if not proc.isalive():
+                        break
+                    continue
+                try:
+                    output = proc.read(4096)
+                except EOFError:
+                    break
+                if output:
+                    logging.debug("CCCaster [%s]: %r", proc.pid, output)
+        except (EOFError, OSError, ValueError) as exc:
+            logging.debug("CCCaster output reader closed: %s", exc)
+        finally:
+            with self._drain_lock:
+                self._draining.discard(proc)
+            logging.info("Stopped CCCaster output reader (PID %s)", proc.pid)
+
+    def start_output_drain(self, proc):
+        """Hand off the PTY once; do not call while a menu parser is reading it."""
+        if proc is None:
+            return
+        with self._drain_lock:
+            if proc in self._draining:
+                return
+            self._draining.add(proc)
+            try:
+                threading.Thread(
+                    target=self.drain_caster_output, args=(proc,), daemon=True
+                ).start()
+            except Exception:
+                self._draining.discard(proc)
+                raise
+
+    def _read_caster_chunks(self, proc, slot='aproc'):
+        """Single menu reader; stop promptly on cancellation, exit or EOF."""
+        try:
+            while getattr(self, slot) is proc and proc.isalive():
+                ready, _, _ = select.select([proc.fileno()], [], [], 0.5)
+                if ready:
+                    chunk = proc.read(4096)
+                logging.info("CCCaster RAW [%s]: %r", proc.pid, chunk)
+
+                    if chunk:
+                        yield chunk
+        except (EOFError, OSError, ValueError) as exc:
+            logging.debug("CCCaster menu reader closed: %s", exc)
+
+    def get_wine_environment(self):
+        """Wine is a system executable, not part of the PyInstaller bundle."""
+        env = os.environ.copy()
+        if getattr(sys, 'frozen', False):
+            original = env.pop('LD_LIBRARY_PATH_ORIG', None)
+            if original is None:
+                env.pop('LD_LIBRARY_PATH', None)
+            else:
+                env['LD_LIBRARY_PATH'] = original
+        return env
+
+    def _spawn_process(self, command):
+        logging.info("Launching: %s", command)
+        logging.info("Working directory: %s", GAME_DIR)
+        proc = PtyProcessUnicode.spawn(
+            command, cwd=GAME_DIR, env=self.get_wine_environment(),
+            dimensions=(24, 80)
+        )
+        # The Windows console can emit characters that are not valid UTF-8.
+        # Keep the reader alive rather than losing the entire process on one.
+        proc.decoder.errors = 'replace'
+        logging.info("PTY process PID: %s", proc.pid)
+        return proc
+
     def spawn_caster(self, *args):
         executable = app_config['settings']['caster_exe'].strip()
+        candidate = os.path.join(GAME_DIR, executable)
+        command = [candidate] if os.path.isfile(candidate) else shlex.split(executable)
+        if not command:
+            raise FileNotFoundError("CCCaster executable is not configured")
 
-        command = shlex.split(executable)
+        # The usual case is a Windows CCCaster executable. Also accept an
+        # explicitly configured Wine command or a native executable.
+        if command[0].lower().endswith('.exe'):
+            wine = shutil.which('wine')
+            if wine is None:
+                raise FileNotFoundError("Wine executable not found")
+            command.insert(0, wine)
 
-        # Automatically launch Windows executables through Wine.
-        if command[0].lower().endswith(".exe"):
-            command.insert(0, "wine")
+        if any(arg.lower().endswith('.exe') for arg in command):
+            if '--no-fork' not in command and '--no-fork' not in args:
+                command.append('--no-fork')
 
-        command.extend(map(str, args))
+        command.extend(str(arg) for arg in args)
+        return self._spawn_process(command)
 
-        return PtyProcess.spawn(command)
+    def spawn_game(self):
+        executable = game_path('MBAA.exe')
+        if not os.path.isfile(executable):
+            raise FileNotFoundError(executable)
+        wine = shutil.which('wine')
+        if wine is None:
+            raise FileNotFoundError("Wine executable not found")
+        return self._spawn_process([wine, executable])
+
+    def _start_stats(self, proc, wins=0):
+        """Only one statistics worker per main session."""
+        with self._stats_lock:
+            if self.aproc is not proc or self._stats_proc is proc:
+                return
+            self._stats_proc = proc
+        def worker():
+            try:
+                self.update_stats(wins=wins, _proc=proc)
+            finally:
+                with self._stats_lock:
+                    if self._stats_proc is proc:
+                        self._stats_proc = None
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ui_for_session(self, proc, callback, *args):
+        def invoke(dt):
+            if self.aproc is proc:
+                callback(*args)
+        Clock.schedule_once(invoke, 0)
+
+    def _ui_popup_text(self, proc, sc, text):
+        def update():
+            popup = getattr(sc, 'active_pop', None)
+            if popup is not None:
+                popup.modal_txt.text = text
+        self._ui_for_session(proc, update)
+
+    def _report_launch_exit(self, sc, proc, slot='aproc'):
+        if getattr(self, slot) is not proc:
+            return
+        if slot == 'tproc':
+            self.kill_host_training()
+        else:
+            self.kill_caster()
+        sc.error_message("CCCaster exited before completing startup.")
 
     def validate_read(self, con):
         if "rollback:" in con or "rolback:" in con:
@@ -331,9 +482,9 @@ class Caster():
                 rlst = re.sub("[^0-9]", "", ''.join(conlst[-r:])) # ...find all numbers in the list
                 if len(rlst) > 0:  # ...if there's at least one number, proceed (rollback suggested frames)
                     #sanitize list: remove floats, floats with %, and whole with %s
-                    con = re.sub('\d+\.\d+', '', con)
-                    con = re.sub('\d+\.\d+%','',con)
-                    con = re.sub('\d+%','',con)
+                    con = re.sub(r'\d+\.\d+', '', con)
+                    con = re.sub(r'\d+\.\d+%','',con)
+                    con = re.sub(r'\d+%','',con)
                     conlst = con.split()
                     n = [i for i in re.findall(
                         '[0-9]+', ' '.join(conlst)) if int(i) < 15] #now find all whole numbers
@@ -344,480 +495,339 @@ class Caster():
                         return n #return list
         return False
 
-    def matchmaking(self, sc, wins=0): #sc is a Screen for UI triggers
+    def _start_online(self, sc, *args, wins=0, clear_offline=True):
         self.kill_caster()
-        self.app.offline_mode = None
+        if clear_offline:
+            self.app.offline_mode = None
+        self._netplay_wins = wins
         try:
-            self.aproc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None 
-        time.sleep(0.5) #UI trigger
-        dialog = sc.active_pop.modal_txt.text
-        # Stats
-        while self.aproc.isalive():
-            con = self.aproc.read()
-            logger.write('\n%s\n' % con.split())
-            if self.find_button(con.split(),'Server',self.aproc):
-                self.aproc.write('2')
-                break
+            proc = self.spawn_caster(*args)
+        except (OSError, ValueError) as exc:
+            sc.error_message("Unable to launch CCCaster: %s" % exc)
+            return None
+        self.aproc = proc
+        return proc
+
+    def _check_session_error(self, sc, proc, text, slot='aproc'):
+        # check_msg retains its original external API. This version only
+        # terminates the session that produced the error, not a newer session.
+        errors = self._caster_errors(text)
+        if not errors:
+            return False
+        if getattr(self, slot) is proc:
+            if slot == 'tproc':
+                self.kill_host_training()
             else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break
-        
-        threading.Thread(target=self.update_stats,args=[wins],daemon=True).start()
+                self.kill_caster()
+            sc.error_message(errors)
+        return True
 
-        cur_con = ""
-        last_con = ""
-        con = ""
+    def _select_menu(self, sc, proc, terms, slot='aproc'):
+        buffer = ""
+        for chunk in self._read_caster_chunks(proc, slot):
+            buffer = (buffer + chunk)[-65536:]
+            text = ansi_escape.sub('', buffer)
+            logger.write("\n%s\n" % chunk.split())
+            if self._check_session_error(sc, proc, text, slot):
+                return False
+            if any(self.find_button(text.split(), term, proc) for term in terms):
+                return True
+        self._report_launch_exit(sc, proc, slot)
+        return False
 
-        logger.write('\n== Matchmaking ==\n')
-        while self.aproc != None and self.aproc.isalive():
-            
-            cur_con = ansi_escape.sub('', str(self.aproc.read()))
-            cur_con_clean = ""
-            for i in cur_con.split():
-                if i.replace('*','').strip() != '':
-                    cur_con_clean += " " + i #this removes ***** junk from caster output
-            if cur_con_clean not in last_con: #we compare against the last fragment to check for dup output
-                con += last_con + cur_con_clean #con is what we send to validate_read
-            elif last_con in cur_con_clean:
-                con += cur_con_clean
+    def _publish_ip(self, sc, proc, address):
+        self.adr = address
+        # LobbyScreen.set_ip performs a network request; keep it on the worker.
+        if sc is getattr(self.app, 'LobbyScreen', None):
+            if self.aproc is proc:
+                sc.set_ip(address)
+        else:
+            self._ui_for_session(proc, sc.set_ip, address)
 
-            logger.write('\n=================================\n' + str(con.split()))
-
-            if self.playing == False and self.ds == -1 and self.rs == -1:
-                session_info = get_session_info(clean_output(con))
-                if session_info['role'] == 'error':
-                    sc.error_message(session_info['errors'])
-                    self.kill_caster()
-                    break
-                elif session_info['role'] != 'waiting':
-                    if int(session_info['delay']) - int(session_info['rollback']) < 0:
-                        self.ds = 0
-                    else:
-                        self.ds = int(session_info['delay']) - int(session_info['rollback'])
-                    self.rs = int(session_info['rollback'])
-                    if session_info['mode'][0] == 'Training':
-                        session_info['mode'].append('0')
-
-                    if app_config['settings']['write_scores'] == '1':
-                        write_name_to_file(1, 'NETPLAY P1')
-                        write_name_to_file(2, 'NETPLAY P2')
-                        reset_score_file(1)
-                        reset_score_file(2)
-                    Clock.schedule_once(partial(self.ui_set_frames,sc,session_info['opponent'],session_info['delay'],session_info['ping'],session_info['mode'][0],session_info['mode'][1]))
-                else:
-                    if last_con != cur_con:
-                        last_con = cur_con
-                    if "Hosting at server" in cur_con:
-                        sc.active_pop.modal_txt.text = dialog + "\n(Hosting, waiting for connection...)"
-                    elif "Waiting for opponent" in cur_con:
-                        sc.active_pop.modal_txt.text = dialog + "\n(Waiting for opponent...)"
-                    elif "Trying connection (UDP" in cur_con:
-                        sc.active_pop.modal_txt.text = dialog + "\n(Trying connection (UDP Tunnel)...)"
-                    elif "Trying connection" in cur_con:
-                        sc.active_pop.modal_txt.text = dialog + "\n(Trying connection...)"
-                    continue
-            else:
-                break
-
-    def host(self, sc, port='0', mode="Versus",t=None, wins=0): #sc is a Screen for UI triggers
-        self.kill_caster()
-        self.app.offline_mode = None
-        try:
-            self.aproc = self.spawn_caster(
-                "-n",
-                *([] if mode != "Training" else ["-t"]),
-                port
-            )
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None       
-
-        # Stats
-        threading.Thread(target=self.update_stats,args=[wins],daemon=True).start()
-
-        logger.write('\n== Host ==\n')
-        while self.aproc.isalive(): # find IP and port combo for host
-            read = self.aproc.read()
-            ip = re.findall(r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d{,5}', read)
-            if ip != []:
-                self.adr = str(ip[0])
-                sc.set_ip(self.adr) #tell UI we have the IP address
-                break
-            elif self.check_msg(read) != []:
-                sc.error_message(self.check_msg(read))
+    def _wait_for_host_ip(self, sc, proc):
+        buffer = ""
+        for chunk in self._read_caster_chunks(proc):
+            buffer = (buffer + chunk)[-65536:]
+            text = ansi_escape.sub('', buffer)
+            if self._check_session_error(sc, proc, text):
                 return None
-        logger.write('Host IP: %s\n' % self.adr)
+            match = re.search(
+                r'\b(?:\d{1,3}\.){3}\d{1,3}:(\d{1,5})(?=\s)',
+                text
+            )
 
-        cur_con = "" #current Caster read
-        last_con = "" #last Caster read
-        con = "" #cumulative string of all cur_con reads
+            if match and 1 <= int(match.group(1)) <= 65535:
+                logging.info("Detected host address: %s", match.group(0))
+                self._publish_ip(sc, proc, match.group(0))
+                return buffer
+        self._report_launch_exit(sc, proc)
+        return None
 
-        while self.aproc.isalive():
+    def _wait_for_netplay(self, sc, proc, t=None, initial_output="", matchmaking=False):
+        """Parse until the frame-selection prompt, then transfer PTY ownership."""
+        buffer = initial_output
+        base_dialog = [None]
 
-            cur_con = ansi_escape.sub('', str(self.aproc.read()))
-            cur_con_clean = ""
-            for i in cur_con.split():
-                if i.replace('*','').strip() != '':
-                    cur_con_clean += " " + i #this removes ***** junk from caster output
-            if cur_con_clean not in last_con: #we compare against the last fragment to check for dup output
-                con += last_con + cur_con_clean #con is what we send to validate_read
-            elif last_con in cur_con_clean:
-                con += cur_con_clean
+        def update_status(status):
+            popup = getattr(sc, 'active_pop', None)
+            if popup is not None:
+                if base_dialog[0] is None:
+                    base_dialog[0] = popup.modal_txt.text
+                popup.modal_txt.text = base_dialog[0] + "\n" + status
 
-            logger.write('\n=================================\n' + str(con.split()))
-
-            if self.playing == False and self.ds == -1 and self.rs == -1:
-                session_info = get_session_info(clean_output(con))
-                if session_info['role'] == 'error':
-                    sc.error_message(session_info['errors'])
+        def parse():
+            text = clean_output(buffer)
+            session_info = get_session_info(text)
+            if session_info['role'] == 'error':
+                if self.aproc is proc:
                     self.kill_caster()
-                    break
-                elif session_info['role'] != 'waiting':
-                    if int(session_info['delay']) - int(session_info['rollback']) < 0:
-                        self.ds = 0
-                    else:
-                        self.ds = int(session_info['delay']) - int(session_info['rollback'])
-                    self.rs = int(session_info['rollback'])
-                    if session_info['mode'][0] == 'Training':
-                        session_info['mode'].append('0')
+                    sc.error_message(session_info['errors'])
+                return True
+            if session_info['role'] != 'waiting':
+                self.rs = int(session_info['rollback'])
+                self.ds = max(0, int(session_info['delay']) - self.rs)
+                mode = session_info['mode']
+                if mode[0] == 'Training' and len(mode) == 1:
+                    mode.append('0')
 
-                    if app_config['settings']['write_scores'] == '1':
-                        write_name_to_file(1, 'NETPLAY P1')
-                        write_name_to_file(2, 'NETPLAY P2')
-                        reset_score_file(1)
-                        reset_score_file(2)
-                    Clock.schedule_once(partial(self.ui_set_frames,sc,session_info['opponent'],session_info['delay'],session_info['ping'],session_info['mode'][0],session_info['mode'][1],t))
-                else:
-                    if last_con != cur_con:
-                        last_con = cur_con
-                    continue
-            else:
-                break
+                if app_config['settings']['write_scores'] == '1':
+                    write_name_to_file(1, 'NETPLAY P1')
+                    write_name_to_file(2, 'NETPLAY P2')
+                    reset_score_file(1)
+                    reset_score_file(2)
 
-    def join(self, ip, sc, t=None, wins=0, *args): #sc is a Screen for UI triggers
-        self.kill_caster()
-        self.app.offline_mode = None
-        try:
-            self.aproc = self.spawn_caster("-n", ip)
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None  
+                self.start_output_drain(proc)
+                self._ui_for_session(
+                    proc, self.ui_set_frames, sc, session_info['opponent'],
+                    session_info['delay'], session_info['ping'],
+                    mode[0], mode[1], t
+                )
+                return True
+                
+            return False
 
-        # Stats
-        threading.Thread(target=self.update_stats,args=[wins],daemon=True).start()
+        if buffer and parse():
+            return
+        for chunk in self._read_caster_chunks(proc):
+            if self.aproc is not proc:
+                return
+            buffer = (buffer + chunk)[-65536:]
+            logger.write("\n=================================\n" + str(chunk.split()))
+            if parse():
+                return
+            if matchmaking:
+                for phrase, status in (
+                    ("Hosting at server", "(Hosting, waiting for connection...)"),
+                    ("Waiting for opponent", "(Waiting for opponent...)"),
+                    ("Trying connection (UDP", "(Trying connection (UDP Tunnel)...)"),
+                    ("Trying connection", "(Trying connection...)"),
+                ):
+                    if phrase in ansi_escape.sub('', chunk):
+                        self._ui_for_session(proc, update_status, status)
+                        break
+            elif "Calculating delay" in clean_output(chunk):
+                self._ui_for_session(proc, sc.calculating_delay)
+        self._report_launch_exit(sc, proc)
 
+    def matchmaking(self, sc, wins=0):
+        proc = self._start_online(sc, wins=wins)
+        if proc is None:
+            return
+        logger.write('\n== Matchmaking ==\n')
+        if self._select_menu(sc, proc, ('Server',)):
+            proc.write('2')
+            self._wait_for_netplay(sc, proc, matchmaking=True)
+
+    def host(self, sc, port='0', mode="Versus", t=None, wins=0):
+        proc = self._start_online(
+            sc, "-n", *(['-t'] if mode == "Training" else []), port, wins=wins
+        )
+        if proc is None:
+            return
+        logger.write('\n== Host ==\n')
+        buffer = self._wait_for_host_ip(sc, proc)
+        if buffer is not None:
+            logger.write('Host IP: %s\n' % self.adr)
+            self._wait_for_netplay(sc, proc, t, initial_output=buffer)
+
+    def join(self, ip, sc, t=None, wins=0, *args):
+        proc = self._start_online(sc, "-n", ip, wins=wins)
+        if proc is None:
+            return
         logger.write('\n== Join ==\n')
+        self._wait_for_netplay(sc, proc, t)
 
-        cur_con = "" #current Caster read
-        last_con = "" #last Caster read
-        con = "" #cumulative string of all cur_con reads
+    def ui_set_frames(self, sc, opponent_name, delay, ping, m=None, rd=None, t=None, *args):
+        sc.set_frames(opponent_name, delay, ping, mode=m, rounds=rd, target=t)
 
-        while self.aproc.isalive():
-
-            cur_con = ansi_escape.sub('', str(self.aproc.read()))
-            cur_con_clean = ""
-            for i in cur_con.split():
-                if i.replace('*','').strip() != '':
-                    cur_con_clean += " " + i #this removes ***** junk from caster output
-            if cur_con_clean not in last_con: #we compare against the last fragment to check for dup output
-                con += last_con + cur_con_clean #con is what we send to validate_read
-            elif last_con in cur_con_clean:
-                con += cur_con_clean
-
-            logger.write('\n=================================\n' + str(con.split()))
-
-            if self.playing == False and self.ds == -1 and self.rs == -1:
-                session_info = get_session_info(clean_output(con))        
-                if session_info['role'] == 'error':
-                    sc.error_message(session_info['errors'])
-                    self.kill_caster()
-                    break
-                elif session_info['role'] != 'waiting':
-                    if int(session_info['delay']) - int(session_info['rollback']) < 0:
-                        self.ds = 0
-                    else:
-                        self.ds = int(session_info['delay']) - int(session_info['rollback'])
-                    self.rs = int(session_info['rollback'])
-                    if session_info['mode'][0] == 'Training':
-                        session_info['mode'].append('0')
-
-                    if app_config['settings']['write_scores'] == '1':
-                        write_name_to_file(1, 'NETPLAY P1')
-                        write_name_to_file(2, 'NETPLAY P2')
-                        reset_score_file(1)
-                        reset_score_file(2)
-                    Clock.schedule_once(partial(self.ui_set_frames,sc,session_info['opponent'],session_info['delay'],session_info['ping'],session_info['mode'][0],session_info['mode'][1],t))
-                else:
-                    if "Calculating delay" in clean_output(con):
-                        sc.calculating_delay()
-                    if last_con != cur_con:
-                        last_con = cur_con
-                    continue
-            else:
-                break
-
-    def ui_set_frames(self,sc,opponent_name,delay,ping,m=None,rd=None,t=None,*args):
-        sc.set_frames(opponent_name,delay,ping,mode=m,rounds=rd,target=t)
-
-    def confirm_frames(self,rf,df,*args):
-        self.kill_host_training()
-        if self.aproc:
-            self.aproc.write(str(rf))
-            self.aproc.write('\x0D')
-            time.sleep(0.5)
-            self.aproc.write(str(df))
-            self.aproc.write('\x0D')
-            self.playing = True
+    def confirm_frames(self, rf, df, *args):
+        with self._frames_lock:
+            proc = self.aproc
+            if proc is None or self.playing or not proc.isalive():
+                return
+            # Stop only the separate temporary training session.
+            self.kill_host_training()
+            if self.aproc is not proc:
+                return
+            try:
+                proc.write(str(rf))
+                proc.write('\x0D')
+                time.sleep(0.5)
+                if self.aproc is not proc or not proc.isalive():
+                    return
+                proc.write(str(df))
+                proc.write('\x0D')
+                self.playing = True
+                self.start_output_drain(proc)
+                self._start_stats(proc, wins=self._netplay_wins)
+            except (EOFError, OSError, ValueError) as exc:
+                logging.warning("Could not confirm CCCaster frames: %s", exc)
 
     def watch(self, ip, sc, *args):
-        self.kill_caster()
-        try:
-            self.aproc = PtyProcess.spawn('%s -n -s %s' % (app_config['settings']['caster_exe'].strip(),ip))
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
-
-        threading.Thread(target=self.update_stats,daemon=True).start()
-
-        logger.write('\n== Watch %s ==\n' % ip)
-        cur_con = ""
-        last_con = ""
-        con = ""
+        proc = self._start_online(sc, "-n", "-s", ip, clear_offline=False)
+        if proc is None:
+            return
         self.broadcasting = True
-
-        while self.aproc.isalive():
-
-            cur_con = ansi_escape.sub('', str(self.aproc.read()))
-            cur_con_clean = ""
-            for i in cur_con.split():
-                if i.replace('*','').strip() != '':
-                    cur_con_clean += " " + i #this removes ***** junk from caster output
-            if cur_con_clean not in last_con: #we compare against the last fragment to check for dup output
-                con += last_con + cur_con_clean #con is what we send to validate_read
-            elif last_con in cur_con_clean:
-                con += cur_con_clean
-            
-            logger.write('\n=================================\n' + str(con.split()))
-
-            session_info = get_session_info(clean_output(con),spectator=True)
-
-            if session_info['role'] == 'error':
-                sc.error_message(session_info['errors'])
-                self.kill_caster()
-                break
-            elif session_info['role'] == 'spectator':
-                logger.write('\n=================================\n')
-                logger.write(str(con.split()))
-                self.aproc.write('1')
+        logger.write('\n== Watch %s ==\n' % ip)
+        buffer = ""
+        for chunk in self._read_caster_chunks(proc):
+            buffer = (buffer + chunk)[-65536:]
+            text = clean_output(buffer)
+            if self._check_session_error(sc, proc, text):
+                return
+            session_info = get_session_info(text, spectator=True)
+            if session_info['role'] == 'spectator':
+                proc.write('1')
+                self.start_output_drain(proc)
+                self._start_stats(proc)
                 if app_config['settings']['write_scores'] == '1':
                     write_name_to_file(1, session_info['player1'])
                     write_name_to_file(2, session_info['player2'])
                     reset_score_file(1)
                     reset_score_file(2)
-                sc.active_pop.modal_txt.text = "Spectating %s mode (%s delay, %s rollback)\n%s %s vs %s %s\n(Tap the spacebar to toggle fast-forward)" % (
-                    session_info['mode'],session_info['delay'],session_info['rollback'],session_info['player1'],session_info['char1'],
-                    session_info['player2'],session_info['char2'])
-                break
+                self._ui_popup_text(
+                    proc, sc,
+                    "Spectating %s mode (%s delay, %s rollback)\n"
+                    "%s %s vs %s %s\n(Tap the spacebar to toggle fast-forward)" % (
+                        session_info['mode'], session_info['delay'], session_info['rollback'],
+                        session_info['player1'], session_info['char1'],
+                        session_info['player2'], session_info['char2']
+                    )
+                )
+                return
+        self._report_launch_exit(sc, proc)
 
-    def broadcast(self, sc, port='0', mode="Versus"): #sc is a Screen for UI triggers
-        self.kill_caster()
+    def broadcast(self, sc, port='0', mode="Versus"):
+        proc = self._start_online(
+            sc, "-n", "-b", *(['-t'] if mode == "Training" else []), port,
+            clear_offline=False
+        )
+        if proc is None:
+            return
         if app_config['settings']['write_scores'] == '1':
             write_name_to_file(1, 'LOCAL P1')
             write_name_to_file(2, 'LOCAL P2')
             reset_score_file(1)
             reset_score_file(2)
-        try:
-            if mode == "Training":
-                self.aproc = PtyProcess.spawn('%s -n -b -t %s' % (app_config['settings']['caster_exe'].strip(),port)) 
-            else:
-                self.aproc = PtyProcess.spawn('%s -n -b %s' % (app_config['settings']['caster_exe'].strip(),port))
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
-        logger.write('\n== Broadcast %s ==\n' % mode)
         self.broadcasting = True
-        threading.Thread(target=self.update_stats,daemon=True).start()
-        while self.aproc.isalive(): # find IP and port combo for host
-            t = self.aproc.read()
-            ip = re.findall(
-                r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d{,5}', t)
-            if ip != []:
-                self.adr = str(ip[0])
-                sc.set_ip(self.adr)
-                break
-            elif self.check_msg(t) != []:
-                sc.error_message(self.check_msg(t))
-                return None
+        logger.write('\n== Broadcast %s ==\n' % mode)
+        if self._wait_for_host_ip(sc, proc) is not None:
+            self.start_output_drain(proc)
+            self._start_stats(proc)
 
-    def training(self,sc):
+    def _run_offline_mode(self, sc, key, title, player_names=None, stats=False):
         self.kill_caster()
         self.startup = True
+        if player_names and app_config['settings']['write_scores'] == '1':
+            for player, name in enumerate(player_names, 1):
+                write_name_to_file(player, name)
+                reset_score_file(player)
         try:
-            proc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
+            proc = self.spawn_caster()
+        except (OSError, ValueError) as exc:
+            self.startup = False
+            sc.error_message("Unable to launch CCCaster: %s" % exc)
+            return
         self.aproc = proc
-        logger.write('\n== Training ==\n')
-        while self.aproc.isalive():
-            con = self.aproc.read()
-            logger.write('\n%s\n' % con.split())
-            if self.find_button(con.split(),'Offline',self.aproc) or self.find_button(con.split(),'Ofline',self.aproc):
-                self.aproc.write('1')
-                self.flag_offline(sc)
-                break
-            else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break
+        logger.write('\n== %s ==\n' % title)
+        if self._select_menu(sc, proc, ('Offline', 'Ofline')):
+            # Retain the tested training pattern: select offline and send
+            # the mode number, then continuously drain the process output.
+            proc.write(str(key))
+            self.start_output_drain(proc)
+            self.flag_offline(sc, stats=stats)
 
-    def host_training(self,sc,*args):
-        self.startup = True
-        try:
-            proc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
-        self.tproc = proc
-        logger.write('\n== Host Training ==\n')
-        while self.tproc.isalive():
-            con = self.tproc.read()
-            logger.write('\n%s\n' % con.split())
-            if self.find_button(con.split(),'Offline',self.tproc) or self.find_button(con.split(),'Ofline',self.tproc):
-                self.tproc.write('1')
-                break
-            else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break 
+    def training(self, sc):
+        self._run_offline_mode(sc, '1', 'Training')
 
-    def local(self,sc):
+    def local(self, sc):
+        self._run_offline_mode(sc, '2', 'Local VS', ('LOCAL P1', 'LOCAL P2'))
+
+    def cpu(self, sc):
+        self._run_offline_mode(sc, '3', 'CPU VS')
+
+    def tournament(self, sc):
+        self._run_offline_mode(sc, '4', 'Tournament VS', ('LOCAL P1', 'LOCAL P2'))
+
+    def replays(self, sc):
+        self._run_offline_mode(sc, '5', 'Replay Theater', ('REPLAY P1', 'REPLAY P2'), stats=True)
+
+    def trials(self, sc):
+        self._run_offline_mode(sc, '6', 'Trials')
+
+    def host_training(self, sc, *args):
+        # This is bound directly to a Kivy button, so never block the UI thread.
+        # It must not change the main session's flags or dismiss its popup.
+        with self._training_lock:
+            if self._training_pending:
+                return
+            if self.tproc is not None:
+                if self.tproc.isalive():
+                    return
+                self._terminate_pty(self.tproc)
+                self.tproc = None
+            self._training_pending = True
+            cancel = self._training_cancel = threading.Event()
+
+        def worker():
+            proc = None
+            try:
+                proc = self.spawn_caster()
+                with self._training_lock:
+                    if cancel.is_set():
+                        self._terminate_pty(proc)
+                        return
+                    self.tproc = proc
+                logger.write('\n== Host Training ==\n')
+                if self._select_menu(sc, proc, ('Offline', 'Ofline'), 'tproc'):
+                    if self.tproc is proc and not cancel.is_set():
+                        proc.write('1')
+                        self.start_output_drain(proc)
+            except (EOFError, OSError, ValueError) as exc:
+                logging.warning("Could not start host training: %s", exc)
+                if proc is not None and self.tproc is proc:
+                    self.kill_host_training()
+                if not cancel.is_set():
+                    sc.error_message("Unable to start host training: %s" % exc)
+            finally:
+                with self._training_lock:
+                    if self._training_cancel is cancel:
+                        self._training_pending = False
+        threading.Thread(target=worker, daemon=True).start()
+
+    def standalone(self, sc):
         self.kill_caster()
         self.startup = True
-        if app_config['settings']['write_scores'] == '1':
-            write_name_to_file(1, 'LOCAL P1')
-            write_name_to_file(2, 'LOCAL P2')
-            reset_score_file(1)
-            reset_score_file(2)
         try:
-            proc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
+            proc = self.spawn_game()
+        except (OSError, ValueError) as exc:
+            self.startup = False
+            sc.error_message("Unable to launch MBAA.exe: %s" % exc)
+            return
         self.aproc = proc
-        while self.aproc.isalive():
-            con = self.aproc.read()
-            if self.find_button(con.split(),'Offline',self.aproc) or self.find_button(con.split(),'Ofline',self.aproc):
-                self.aproc.write('2')
-                self.flag_offline(sc)
-                break
-            else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break
-
-    def cpu(self,sc):
-        self.kill_caster()
-        self.startup = True
-        try:
-            proc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
-        self.aproc = proc
-        while self.aproc.isalive():
-            con = self.aproc.read()
-            if self.find_button(con.split(),'Offline',self.aproc) or self.find_button(con.split(),'Ofline',self.aproc):
-                self.aproc.write('3')
-                self.flag_offline(sc)
-                break
-            else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break
-
-    def trials(self,sc):
-        self.kill_caster()
-        self.startup = True
-        try:
-            proc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
-        self.aproc = proc
-        while self.aproc.isalive():
-            con = self.aproc.read()
-            if self.find_button(con.split(),'Offline',self.aproc) or self.find_button(con.split(),'Ofline',self.aproc):
-                self.aproc.write('6')
-                self.flag_offline(sc)
-                break
-            else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break
-
-    def tournament(self,sc):
-        self.kill_caster()
-        self.startup = True
-        if app_config['settings']['write_scores'] == '1':
-            write_name_to_file(1, 'LOCAL P1')
-            write_name_to_file(2, 'LOCAL P2')
-            reset_score_file(1)
-            reset_score_file(2)
-        try:
-            proc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
-        self.aproc = proc
-        while self.aproc.isalive():
-            con = self.aproc.read()
-            if self.find_button(con.split(),'Offline',self.aproc) or self.find_button(con.split(),'Ofline',self.aproc):
-                self.aproc.write('4')
-                self.flag_offline(sc)
-                break
-            else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break
-
-    def replays(self,sc):
-        self.kill_caster()
-        self.startup = True
-        if app_config['settings']['write_scores'] == '1':
-            write_name_to_file(1, 'REPLAY P1')
-            write_name_to_file(2, 'REPLAY P2')
-            reset_score_file(1)
-            reset_score_file(2)
-        try:
-            proc = self.spawn_caster
-        except FileNotFoundError:
-            sc.error_message('%s not found.' % app_config['settings']['caster_exe'].strip())
-            return None
-        self.aproc = proc
-        while self.aproc.isalive():
-            con = self.aproc.read()
-            if self.find_button(con.split(),'Offline',self.aproc) or self.find_button(con.split(),'Ofline',self.aproc):
-                self.aproc.write('5')
-                self.flag_offline(sc)
-                break
-            else:
-                if self.check_msg(con) != []:
-                    sc.error_message(self.check_msg(con))
-                    break
-    
-    def standalone(self,sc):
-        self.kill_caster()
-        try:
-            self.aproc = PtyProcess.spawn('MBAA.exe')
-            self.flag_offline(sc,stats=False)
-        except FileNotFoundError:
-            sc.error_message('MBAA.exe not found.')
-            return None
+        # No CCCaster menu is involved, so start draining immediately.
+        self.start_output_drain(proc)
+        self.flag_offline(sc, stats=False)
 
     def find_button(self,read,term,proc):
         current_btn = None
@@ -836,117 +846,108 @@ class Caster():
         else:
             return False
 
-    # def flag_offline(self,sc,stats=True): #stats tells us whether or not to pull info from the game
-    #     while True:
-    #         cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
-    #         task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
-    #         try:
-    #             task_data.replace("\"", "").split(",")[1]
-    #         except IndexError:
-    #             pass
-    #         else:
-    #             if self.offline is False:
-    #                 self.startup = False
-    #                 self.offline = True
-    #                 if stats is True:
-    #                     threading.Thread(target=self.update_stats,daemon=True).start()
-    #                 break
-    #         if self.aproc != None:
-    #             if self.aproc.isalive() is False:
-    #                 break
-    #         else:
-    #             break
-    #     sc.dismiss_active_pop()
-
-    #Linux version of flag offline
     def flag_offline(self, sc, stats=True):
-        while True:
+        proc = self.aproc
+        if proc is None:
+            return
+        # Process discovery is not the same as game readiness, but matches
+        # the tested training behavior. Do not wait indefinitely on failure.
+        deadline = time.monotonic() + 60
+        while self.aproc is proc and proc.isalive():
             pid = self.find_game_pid()
-
             if pid is not None:
-                if self.offline is False:
-                    self.startup = False
-                    self.offline = True
-
-                    if stats is True:
-                        self.pid = pid
-                        threading.Thread(
-                            target=self.update_stats,
-                            daemon=True
-                        ).start()
-
+                self.startup = False
+                self.offline = True
+                self.pid = pid
+                if stats:
+                    self._start_stats(proc)
+                self._ui_for_session(proc, sc.dismiss_active_pop)
+                return
+            if time.monotonic() >= deadline:
                 break
-
-            if self.aproc is None or not self.aproc.isalive():
-                break
-
             time.sleep(0.1)
+        if self.aproc is proc:
+            self.kill_caster()
+            sc.error_message("MBAACC did not start.")
 
-        sc.dismiss_active_pop()
+    @staticmethod
+    def _is_game_process(process):
+        name = (process.info.get('name') or '').lower()
+        args = process.info.get('cmdline') or []
+        argv0 = args[0].replace(chr(92), '/').rsplit('/', 1)[-1].lower() if args else ''
+        return (
+            process.info.get('pid') != os.getpid()
+            and process.info.get('status') != psutil.STATUS_ZOMBIE
+            and (name == 'mbaa.exe' or argv0 == 'mbaa.exe')
+        )
 
-    # def find_pid(self):
-    #     if self.pid == None:
-    #         cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
-    #         task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
-    #         try:
-    #             pid = task_data.replace("\"", "").split(",")[1]
-    #         except IndexError:
-    #             return False
-    #         else:
-    #             try:
-    #                 self.pid = k32.OpenProcess(PROCESS_VM_READ, 0, int(pid))
-    #             except ValueError:
-    #                 return False
-    #             else:
-    #                 return True 
-    #     else:
-    #         return True
+    @staticmethod
+    def _descendant_pids(proc):
+        if proc is None:
+            return set()
+        try:
+            return {proc.pid} | {child.pid for child in psutil.Process(proc.pid).children(recursive=True)}
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return set()
 
-    #Linux version of pid finding
     def find_game_pid(self):
-        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+        # Do not match Concerto's CLI arguments or arbitrary Wine commands.
+        # If there are multiple Wine game processes, prefer our main PTY's
+        # descendants and never choose an ambiguous or host-training game.
+        candidates = []
+        main_pids = self._descendant_pids(self.aproc)
+        training_pids = self._descendant_pids(self.tproc)
+        for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'status', 'uids']):
             try:
-                name = (proc.info['name'] or '').lower()
-                cmdline = proc.info['cmdline'] or []
-
-                if name == 'mbaa.exe' or any(
-                    'mbaa.exe' in arg.lower()
-                    for arg in cmdline
-                ):
-                    return proc.info['pid']
-
+                uids = proc.info.get('uids')
+                if uids is None or uids.real != os.getuid():
+                    continue
+                if self._is_game_process(proc) and proc.pid not in training_pids:
+                    candidates.append(proc.pid)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
+        owned = [pid for pid in candidates if pid in main_pids]
+        if len(owned) == 1:
+            return owned[0]
+        # Wine sometimes reparents its Windows processes. Only use the global
+        # fallback with a single candidate and no parallel training session.
+        if not owned and len(candidates) == 1 and self.tproc is None and not self._training_pending:
+            return candidates[0]
         return None
-    
-    #This is just here to redirect pid calls
+
     def find_pid(self):
         if self.pid is not None:
-            if psutil.pid_exists(self.pid):
-                return True
-
+            try:
+                process = psutil.Process(self.pid)
+                if process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                    name = process.name().lower()
+                    args = process.cmdline()
+                    arg0 = args[0].replace(chr(92), '/').rsplit('/', 1)[-1].lower() if args else ''
+                    if name == 'mbaa.exe' or arg0 == 'mbaa.exe':
+                        return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
             self.pid = None
-
         self.pid = self.find_game_pid()
-
         return self.pid is not None
-    
-    def update_stats(self,once=False,wins=0):
+
+    def update_stats(self,once=False,wins=0, _proc=None):
+        active_proc = self.aproc if _proc is None else _proc
         # Used to update presence only on state change 
         state = None
         p1wins = 0
         p2wins = 0
         p1_set_wins = 0
         p2_set_wins = 0
-        replay_dir = Path.cwd() / 'ReplayVS'
+        replay_dir = Path(GAME_DIR) / 'ReplayVS'
         replay_count = len(list(replay_dir.iterdir())) if replay_dir.exists() else 0 #to check for set limit conditions
         menu_value = None #set to menucount addr when entering retry screen 
         while True:
-            if self.aproc is None:
+            if active_proc is None or self.aproc is not active_proc:
                 break
             if self.find_pid():
-                self.stats = {
+                stats = {
                     "state": self.read_memory(0x54EEE8),
                     "p1char": self.read_memory(0x74D8FC),
                     "p1moon": self.read_memory(0x74D900),
@@ -959,7 +960,15 @@ class Caster():
                     "towin": self.read_memory(0x553FDC),
                     "menucount" : self.read_memory(0x767440)
                 }
-                if self.app.discord is True:
+                if any(value is None for value in stats.values()):
+                    if once:
+                        break
+                    time.sleep(0.5)
+                    continue
+                if self.aproc is not active_proc:
+                    break
+                self.stats = stats
+                if self.app.discord is True and 'presence' in globals():
                 # Check if in game once
                     if self.stats["state"] == 1 and self.stats["state"] != state:
                         p1_char = "%s-" % MOON[self.stats["p1moon"]] + CHARACTER[self.stats["p1char"]]
@@ -1007,7 +1016,7 @@ class Caster():
                             presence.character_select(self.app.mode)
                         state = self.stats["state"]
                 if app_config['settings']['write_scores'] == '1':
-                    mode = self.app.offline_mode
+                    mode = self.app.offline_mode or ''
                     if self.app.mode.lower() == 'direct match' or mode.lower() == 'spectating' or mode.lower() == 'tournament vs' or mode.lower() == 'local vs' or mode.lower() == 'replay theater':
                         try:
                             if self.stats["p1wins"] > p1wins and self.stats["p1wins"] == self.stats["towin"]:
@@ -1028,17 +1037,19 @@ class Caster():
                         menu_value = self.stats['menucount']
                     else:
                         diff = self.stats['menucount'] - menu_value
-                        if (diff >= 2 or diff >= -1) and caster_config['settings']['autoReplaySave'] == '1' and len(os.listdir(os.getcwd() + '\ReplayVS')) > replay_count:
+                        if (diff >= 2 or diff >= -1) and caster_config['settings']['autoReplaySave'] == '1' and replay_dir.is_dir() and len(list(replay_dir.iterdir())) > replay_count:
                             #print("Set limit reached, auto replay save found. Killing in 3...")
                             time.sleep(3)
-                            self.kill_caster()
+                            if self.aproc is active_proc:
+                                self.kill_caster()
                         elif (diff >= 1 or diff >= -1) and caster_config['settings']['autoReplaySave'] == '0':
                             #print("Set Limit reached, no auto replay save. Killing in 5...")
                             time.sleep(5)
-                            self.kill_caster()
+                            if self.aproc is active_proc:
+                                self.kill_caster()
                     
                     #if caster_config['settings']['autoReplaySave'] == '1':
-                    #    if len(os.listdir(os.getcwd() + '\ReplayVS')) > replay_count:
+                    #    if replay_dir.is_dir() and len(list(replay_dir.iterdir())) > replay_count:
                     #        
                     #    else:
                     #        print("Set limit reached, auto replay save. Waiting...")
@@ -1048,65 +1059,86 @@ class Caster():
             else:
                 time.sleep(0.5)
 
-    # def read_memory(self,addr):
-    #     try:
-    #         if self.find_pid():
-    #             if k32.ReadProcessMemory(self.pid, addr, buf, STRLEN, ctypes.byref(s)):
-    #                 return int.from_bytes(buf.raw, "big")
-    #         else:
-    #             return None
-    #     except:
-    #         logging.warning('READ MEMORY: %s' % sys.exc_info()[0])
-    #         return None
-
     def read_memory(self, addr):
-        try:
-            if not self.find_pid():
+        if not self.find_pid():
+            return None
+        pid = self.pid
+        if self._memory_failure is not None and self._memory_failure[0] == pid:
+            if time.monotonic() < self._memory_retry_at:
+                time.sleep(0.01)
                 return None
 
-            return linux_read_memory(self.pid, addr)
-
-        except Exception as e:
-            logging.warning('READ MEMORY: %s', e)
+        try:
+            value = linux_read_memory(pid, addr)
+            self._memory_failure = None
+            self._memory_retry_at = 0.0
+            return value
+        except OSError as exc:
+            failure = (pid, exc.errno)
+            if failure != self._memory_failure:
+                logging.warning("READ MEMORY (PID %s): %s", pid, exc)
+            self._memory_failure = failure
+            # Memory statistics are optional; do not require security changes
+            # or flood the logs if the kernel denies access.
+            self._memory_retry_at = time.monotonic() + 2.0
             return None
-        
-    # def kill_host_training(self):
-    #     subprocess.run('taskkill /f /im MBAA.exe', shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    #     #if self.tproc != None:
-    #     #    del self.tproc
-    #     self.tproc = None
 
-    def kill_host_training(self):
-        pid = self.find_game_pid()
-
-        if pid is not None:
+    @staticmethod
+    def _terminate_pty(proc):
+        if proc is None:
+            return
+        # Record only the process's actual descendants before terminating it.
+        # Never use a global taskkill/wineserver kill or kill an arbitrary game.
+        try:
+            children = psutil.Process(proc.pid).children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            children = []
+        for child in reversed(children):
             try:
-                psutil.Process(pid).kill()
-            except psutil.NoSuchProcess:
+                if child.name().lower() == 'mbaa.exe':
+                    child.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        try:
+            if proc.isalive():
+                proc.terminate(force=True)
+        except (EOFError, OSError, ValueError) as exc:
+            logging.warning("Failed to terminate CCCaster: %s", exc)
+        finally:
+            try:
+                proc.close(force=True)
+            except (EOFError, OSError, ValueError):
                 pass
 
-        self.tproc = None
+    def kill_host_training(self):
+        with self._training_lock:
+            self._training_cancel.set()
+            proc = self.tproc
+            self.tproc = None
+        if proc is not None:
+            self._terminate_pty(proc)
 
     def kill_caster(self):
         self.adr = None
         self.rs = -1
         self.ds = -1
-        killed = False
-        
-        if self.aproc is not None:
-            try:
-                self.aproc.terminate(force=True)
-            except Exception as e:
-                logging.warning("Failed to terminate CCCaster: %s", e)
-            killed = True
-
+        proc = self.aproc
+        killed = proc is not None
+        # Clear the reference before stopping the old process so its reader
+        # cannot continue parsing output against the next session.
         self.aproc = None
+        self.kill_host_training()
+        self._terminate_pty(proc)
+
         self.startup = False
         self.offline = False
         self.broadcasting = False
         self.playing = False
         self.pid = None
-        if self.app.discord is True:
+        self.stats = {}
+        self._memory_failure = None
+        self._memory_retry_at = 0.0
+        if self.app.discord is True and 'presence' in globals():
             if self.app.LobbyScreen.type != None:
                 if self.app.LobbyScreen.type.lower() == 'public':
                     self.app.mode = 'Public Lobby'
@@ -1122,7 +1154,7 @@ class Caster():
                     self.app.mode = 'Menu'
                     presence.menu()
 
-    def check_msg(self,s):
+    def _caster_errors(self,s):
         e = []
         for i in error_strings:
             if i in s:
@@ -1131,6 +1163,10 @@ class Caster():
                 else:
                     e.append(i)
                 logger.write('\n%s\n' % e)
-        if e != []:
-            self.kill_caster()
         return e
+
+    def check_msg(self, s):
+        errors = self._caster_errors(s)
+        if errors:
+            self.kill_caster()
+        return errors

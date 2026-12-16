@@ -12,6 +12,7 @@ class OptionScreen(ConcertoScreen):
         super().__init__(CApp)
     
     def load(self):
+        print("Entered Load Function")
         try:
             self.ids['netplay_port'].text = app_config['settings']['netplay_port']
             self.ids['caster_exe'].text = app_config['settings']['caster_exe']
@@ -42,6 +43,7 @@ class OptionScreen(ConcertoScreen):
             self.ids['screen_filter'].active = game_config[indexes.SCREEN_FILTER] == 1
             self.ids['view_fps'].active = game_config[indexes.VIEW_FPS] == 1
             self.ids['screen_resolution'].text = system_config['System']['ScreenW'] + 'x' + system_config['System']['ScreenH']
+            print(self.ids['screen_resolution'].text)
             self.ids['fullscreen'].active = True if system_config['System']['Windowed'] == '0' else False
             self.app.sm.current = 'Options'
         except KeyError:
@@ -180,25 +182,31 @@ class OptionScreen(ConcertoScreen):
                 config_string = f.read()
             app_config.read_string(config_string)
 
+            #explicitly convert resolutions to ints to remove whitespace and prevent config reading errors
             with open(SYSTEM_INI, 'r') as f:
                 config_file = f.readlines()
                 n = 0
                 for i in config_file:
                     if "ScreenW" in i:
-                        config_file[n] = "ScreenW= %s\n" % self.ids['screen_resolution'].text.split('x')[0]
+                        config_file[n] = "ScreenW=%s\r\n" % int(self.ids['screen_resolution'].text.split('x')[0])
+                        print("ScreenW=%s\r\n" % int(self.ids['screen_resolution'].text.split('x')[0]))
                     elif "ScreenH" in i:
-                        config_file[n] = "ScreenH= %s\n" % self.ids['screen_resolution'].text.split('x')[1]
+                        config_file[n] = "ScreenH=%s\r\n" % int(self.ids['screen_resolution'].text.split('x')[1])
+                        print("ScreenH=%s\r\n" % int(self.ids['screen_resolution'].text.split('x')[1]))
                     elif "Windowed" in i:
-                        config_file[n] = "Windowed= %s\n" % ('0' if self.ids['fullscreen'].active is True else '1')
+                        config_file[n] = "Windowed=%s\r\n" % (int('0') if self.ids['fullscreen'].active is True else int('1'))
                     n += 1
                 out = open(SYSTEM_INI,'w')
                 out.writelines(config_file)
+                print(config_file)
                 out.close()
                 f.close()
+
             with open(SYSTEM_INI, 'r') as f:
                 config_string = f.read()
-            system_config.read_string(config_string)
 
+            system_config.read_string(config_string)
+            print("config_string: " + config_string)
             # Reload BGM if it changed
             if change_sound == True:
                 self.app.sound.switch()

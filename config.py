@@ -205,11 +205,11 @@ if not os.path.exists(SYSTEM_INI):
         f.write('PosX= 1\n')
         f.write('PosY= 1\n')
         f.write('AspectRatio= 0\n')
-        f.write('NoVsMovie= 1\n')
-        f.write('Windowed= 1\n')
-        f.write('ScreenW= 640\n')
-        f.write('ScreenH= 480\n')
-        f.write('Bpp= 32\n')
+        f.write('NoVsMovie=1\n')
+        f.write('Windowed=1\n')
+        f.write('ScreenW=640\n')
+        f.write('ScreenH=480\n')
+        f.write('Bpp=32\n')
         f.close()
         
 with open(SYSTEM_INI,'r') as f:
