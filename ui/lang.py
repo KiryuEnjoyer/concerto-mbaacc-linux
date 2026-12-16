@@ -1,9 +1,11 @@
-import logging, json, sys, os
+# Copyright (c) 2021 Shiburizu. Licensed under the MIT License (see LICENSE).
+import logging
+import json
 
-if hasattr(sys, '_MEIPASS'):
-    LOC_STRINGS = json.load(open(os.path.join(sys._MEIPASS,'./ui/strings.json'),encoding='utf-8'))
-else:
-    LOC_STRINGS = json.load(open('./ui/strings.json',encoding='utf-8'))
+from config import resource_path
+
+with open(resource_path('ui', 'strings.json'), encoding='utf-8') as f:
+    LOC_STRINGS = json.load(f)
 
 #TODO LOC_STRINGS
 #Map Option combo boxes to localized choices, including online menu

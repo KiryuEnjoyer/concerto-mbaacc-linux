@@ -1,18 +1,79 @@
+# Copyright (c) 2021 Shiburizu. Licensed under the MIT License (see LICENSE).
 import os
 import sys
 import logging
-if getattr(sys,'frozen', False): #frozen exe
-    PATH = os.path.dirname(sys.argv[0]) + '\\'
-    logging.basicConfig(filename= os.path.dirname(sys.argv[0]) + '\\concerto.log', level=logging.DEBUG)
-else: #not frozen
-    PATH = os.path.dirname(os.path.abspath(__file__)) + '\\'
-    logging.basicConfig(filename= os.path.dirname(os.path.abspath(__file__)) + '\\concerto.log', level=logging.DEBUG)
+
+IS_FROZEN = getattr(sys, 'frozen', False)
+BASE_DIR = os.path.dirname(os.path.abspath(
+    sys.executable if IS_FROZEN else __file__
+))
+RESOURCE_DIR = os.path.abspath(getattr(sys, '_MEIPASS', BASE_DIR))
+
+
+def resource_path(*parts):
+    """Read-only assets shipped with Concerto (source or PyInstaller bundle)."""
+    return os.path.join(RESOURCE_DIR, *parts)
+
+
+def game_path(*parts):
+    """Game files and writable configuration, next to MBAA.exe."""
+    return os.path.join(GAME_DIR, *parts)
+
+
+def find_game_directory():
+    if IS_FROZEN:
+        # Linux binary is installed beside MBAA.exe.
+        candidates = [BASE_DIR]
+    else:
+        # accept a game directory or the full MBAA.exe path.
+        explicit = next(
+            (arg for arg in sys.argv[1:]
+             if not arg.startswith('-') and not arg.lower().startswith('concerto://')),
+            None
+        )
+        if explicit is not None:
+            candidate = os.path.abspath(os.path.expanduser(explicit))
+            if os.path.basename(candidate).lower() == 'mbaa.exe':
+                candidate = os.path.dirname(candidate)
+            candidates = [candidate]
+        else:
+            candidates = [os.getcwd(), BASE_DIR]
+
+    for directory in candidates:
+        if os.path.isfile(os.path.join(directory, 'MBAA.exe')):
+            return directory
+
+    raise FileNotFoundError(
+        'MBAA.exe could not be found. Checked: ' + ', '.join(candidates)
+        + '. In source mode, pass the MBAACC directory or MBAA.exe as an argument.'
+    )
+
+
+GAME_DIR = find_game_directory()
+
+# Keep the original execution environment and legacy trailing-separator PATH.
+PATH = GAME_DIR + os.sep
+os.chdir(GAME_DIR)
+
+logging.basicConfig(
+    filename=game_path('concerto.log'),
+    level=logging.DEBUG
+)
+logging.info('Concerto directory: %s', BASE_DIR)
+logging.info('Game directory: %s', GAME_DIR)
+logging.info('Resource directory: %s', RESOURCE_DIR)
+
+# These must be set before importing Kivy, which otherwise may consume argv.
+os.environ['KIVY_NO_ARGS'] = '1'
+#os.environ['KIVY_AUDIO'] = 'sdl2'
+# Configure audio before importing Kivy.
+os.environ.setdefault("KIVY_AUDIO", "ffpyplayer")
+
 import configparser
 from kivy.config import Config
 from kivy.resources import resource_add_path
-if hasattr(sys, '_MEIPASS'):
-    resource_add_path(os.path.join(sys._MEIPASS))
-os.environ["KIVY_AUDIO"] = "sdl2"
+resource_add_path(RESOURCE_DIR)
+resource_add_path(GAME_DIR)
 # Kivy app configs
 Config.set('graphics', 'width', '600')
 Config.set('graphics', 'height', '400')
@@ -21,7 +82,7 @@ Config.set('graphics', 'multisamples', 0)
 Config.set('graphics', 'fullscreen', 0)
 Config.set('kivy', 'desktop', 1)
 Config.set('input', 'mouse', 'mouse,multitouch_on_demand')
-Config.set('kivy', 'window_icon', 'concertoicon.ico')
+Config.set('kivy', 'window_icon', resource_path('res', 'concertoicon.png'))
 Config.set(
     "kivy",
     "default_font",
@@ -55,9 +116,9 @@ caster_opt = {
         'autoReplaySave' : '1',
         'matchmakingRegion': 'NA West'
 }
-if os.path.exists(PATH + 'cccaster\\config.ini'):
+if os.path.exists(game_path('cccaster', 'config.ini')):
     clean = []
-    with open(PATH + 'cccaster\\config.ini') as f:
+    with open(game_path('cccaster', 'config.ini')) as f:
         for i in f.readlines():
             for x in caster_opt:
                 if x in i:
@@ -68,21 +129,21 @@ if os.path.exists(PATH + 'cccaster\\config.ini'):
         except KeyError:
             pass
     if len(caster_opt) != 0:
-        with open(PATH + 'cccaster\\config.ini','a') as f:
+        with open(game_path('cccaster', 'config.ini'),'a') as f:
             for k,v in caster_opt.items():
                 f.write('\n%s=%s' % (k,v))
             f.close()
-    with open(PATH + 'cccaster\\config.ini', 'r') as f:
+    with open(game_path('cccaster', 'config.ini'), 'r') as f:
             config_string = f.read()
     caster_config = configparser.ConfigParser()
     caster_config.read_string('[settings]\n' + config_string)
 else:
-    if os.path.isdir(PATH + 'cccaster'):
-        with open(PATH + 'cccaster\\config.ini', 'w') as f:
+    if os.path.isdir(game_path('cccaster')):
+        with open(game_path('cccaster', 'config.ini'), 'w') as f:
             for k,v in caster_opt.items():
                     f.write('\n%s=%s' % (k,v))
             f.close()
-        with open(PATH + 'cccaster\\config.ini', 'r') as f:
+        with open(game_path('cccaster', 'config.ini'), 'r') as f:
             config_string = f.read()
         caster_config = configparser.ConfigParser()
         caster_config.read_string('[settings]\n' + config_string)
@@ -97,14 +158,14 @@ opt = [
         'caster_exe',
         'bgm_track'
 ]
-if os.path.exists(PATH + 'concerto.ini'):
-    with open(PATH + 'concerto.ini') as f:
+if os.path.exists(game_path('concerto.ini')):
+    with open(game_path('concerto.ini')) as f:
         for i in f.readlines():
             for x in opt:
                 if x in i:
                     opt.remove(x)
     if len(opt) != 0:
-        with open(PATH + 'concerto.ini','a') as f:
+        with open(game_path('concerto.ini'),'a') as f:
             for i in opt:
                 if i == 'caster_exe':
                     f.write('\ncaster_exe=cccaster.v3.1.exe\n')
@@ -114,7 +175,7 @@ if os.path.exists(PATH + 'concerto.ini'):
                     f.write('\n%s=0\n' % i)
             f.close()
 else:
-    with open(PATH + 'concerto.ini', 'w') as f:
+    with open(game_path('concerto.ini'), 'w') as f:
         f.write('[settings]')
         for i in opt:
             if i == 'caster_exe':
@@ -124,15 +185,22 @@ else:
             else:
                 f.write('\n%s=0\n' % i)
         f.close()
-with open(PATH + 'concerto.ini','r') as f:
+with open(game_path('concerto.ini'),'r') as f:
     config_string = f.read()
 app_config = configparser.ConfigParser()
 app_config.read_string(config_string)
 
 # apparently fresh DVD installations are missing this file.
 system_config = None
-if not os.path.exists(PATH + 'System\\_App.ini'):
-    with open(PATH + 'System\\_App.ini','w') as f:
+SYSTEM_DIR = next(
+    (os.path.join(GAME_DIR, name) for name in ('System', 'system')
+     if os.path.isdir(os.path.join(GAME_DIR, name))),
+    game_path('System')
+)
+os.makedirs(SYSTEM_DIR, exist_ok=True)
+SYSTEM_INI = os.path.join(SYSTEM_DIR, '_App.ini')
+if not os.path.exists(SYSTEM_INI):
+    with open(SYSTEM_INI,'w') as f:
         f.write('[System]\n')
         f.write('PosX= 1\n')
         f.write('PosY= 1\n')
@@ -144,7 +212,7 @@ if not os.path.exists(PATH + 'System\\_App.ini'):
         f.write('Bpp= 32\n')
         f.close()
         
-with open(PATH + 'System\\_App.ini','r') as f:
+with open(SYSTEM_INI,'r') as f:
     config_string = f.read()
 system_config = configparser.ConfigParser()
 system_config.read_string(config_string)
@@ -152,19 +220,18 @@ system_config.read_string(config_string)
 LOBBYURL = "https://concerto-mbaacc.shib.live/l"
 VERSIONURL = "https://concerto-mbaacc.shib.live/v"
 CURRENT_VERSION = '1.04'
-DEBUG_VERSION = '1.05-rc' # set to '' if not in use. This string is printed to logging to track specific test builds.
+DEBUG_VERSION = '1.04-linux' # set to '' if not in use. This string is printed to logging to track specific test builds.
 def find_img(file):
-    if os.path.exists(file):
-        return PATH + file
-    else:
-        return 'res/%s' % file
+    custom = game_path(file)
+    if os.path.isfile(custom):
+        return custom
+    return resource_path('res', file)
 
-def img_credit(file,txt):
-    if os.path.exists(file):
-        return ''
-    else:
-        return txt
-    
+
+def img_credit(file, txt):
+    return '' if os.path.isfile(game_path(file)) else txt
+
+
 resolutions = [
     "640x480",
     "720x480",

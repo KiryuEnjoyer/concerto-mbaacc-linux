@@ -1,9 +1,19 @@
+# Copyright (c) 2021 Shiburizu. Licensed under the MIT License (see LICENSE).
+import faulthandler
+
+faulthandler.enable()
+
+faulthandler.dump_traceback_later(
+    10,
+    repeat=True
+)
+
 import sys
 from config import *  # App config functions
 from gamedata import *
 # System
 import requests
-import time
+import psutil
 import threading
 import subprocess
 
@@ -25,14 +35,16 @@ from mbaacc import Caster
 # Kivy
 from kivy.uix.screenmanager import ScreenManager, FadeTransition
 from kivy.app import App
-from kivy.lang import Builder
-Builder.load_file('Concerto.kv')
+from kivy.clock import Clock
 # Internal UI objects
 from ui import lobbyscreen, lobbylist, offlinescreen, onlinescreen, mainscreen, resourcescreen, optionscreen, aboutscreen, sound, buttons, lang
 
 class Concerto(App):
     def __init__(self, **kwargs):
+        # Let Kivy load the exact bundled KV file once, before build().
+        kwargs.setdefault('kv_file', resource_path('Concerto.kv'))
         super(Concerto, self).__init__(**kwargs)
+        self._monitor_stop = threading.Event()
         self.discord = False #Discord support flag
         self.mode = 'Menu' # current mode selection
         self.offline_mode = None #secondary Offline activity, mostly for lobby
@@ -42,96 +54,72 @@ class Concerto(App):
         self.lang = ui.lang.current_lang
 
     def build(self):
+        print("BUILD STARTED", flush=True)
+
+        print("Initializing sound", flush=True)
         self.sound = sound.Sound()
-        self.MainScreen = mainscreen.MainScreen(CApp=self)
-        self.OnlineScreen = onlinescreen.OnlineScreen(CApp=self)
-        self.OfflineScreen = offlinescreen.OfflineScreen(CApp=self)
-        self.ResourceScreen = resourcescreen.ResourceScreen(CApp=self)
-        self.OptionScreen = optionscreen.OptionScreen(CApp=self)
-        self.LobbyList = lobbylist.LobbyList(CApp=self)
-        self.LobbyScreen = lobbyscreen.LobbyScreen(CApp=self)
-        self.AboutScreen = aboutscreen.AboutScreen(CApp=self)
-        self.sm.add_widget(self.MainScreen)
-        self.sm.add_widget(self.OnlineScreen)
-        self.sm.add_widget(self.OfflineScreen)
-        self.sm.add_widget(self.ResourceScreen)
-        self.sm.add_widget(self.OptionScreen)
-        self.sm.add_widget(self.LobbyList)
-        self.sm.add_widget(self.LobbyScreen)
-        self.sm.add_widget(self.AboutScreen)
-        c = threading.Thread(target=self.checkPop,daemon=True)
-        c.start()
+
+        screens = [
+            ("MainScreen", mainscreen.MainScreen),
+            ("OnlineScreen", onlinescreen.OnlineScreen),
+            ("OfflineScreen", offlinescreen.OfflineScreen),
+            ("ResourceScreen", resourcescreen.ResourceScreen),
+            ("OptionScreen", optionscreen.OptionScreen),
+            ("LobbyList", lobbylist.LobbyList),
+            ("LobbyScreen", lobbyscreen.LobbyScreen),
+            ("AboutScreen", aboutscreen.AboutScreen)
+        ]
+
+        for name, screen_class in screens:
+            print(f"Creating {name}", flush=True)
+
+            screen = screen_class(CApp=self)
+            setattr(self, name, screen)
+
+            print(f"Adding {name} to ScreenManager", flush=True)
+            self.sm.add_widget(screen)
+
+            print(f"{name} completed", flush=True)
+
+        self.sm.current = 'Main'
+
+        print(f"Screens: {self.sm.screen_names}", flush=True)
+        print(f"Current screen: {self.sm.current}", flush=True)
+        print("BUILD COMPLETED", flush=True)
+
         return self.sm
 
     def on_start(self):
+        print("ON_START ENTERED", flush=True)
+
+        Clock.schedule_once(
+            lambda dt: print("KIVY EVENT LOOP RUNNING", flush=True),
+            1
+        )
+
         logging.info('Concerto: Version %s' % CURRENT_VERSION)
         if DEBUG_VERSION != "":
             logging.info('Concerto: Debug Version %s' % DEBUG_VERSION)
-        logging.warning('Concerto: old CWD is %s' % os.getcwd()) 
-        os.chdir(PATH)
-        logging.warning('Concerto: new CWD is %s' % os.getcwd())
-        #necessary file sanity checks
-        e = []
+        logging.info('Concerto: working directory is %s', os.getcwd())
+        logging.info('Concerto: argv is %s', sys.argv)
+        logging.info('Concerto: PATH is %s', PATH)
 
-        # Register concerto:// URL protocol handler
-        try:
-            applications_dir = Path.home() / ".local/share/applications"
-            applications_dir.mkdir(parents=True, exist_ok=True)
+        errors = []
+        # In development, sys.executable is the Python interpreter, not our app.
+        # Register the actual installed Linux binary only.
+        if IS_FROZEN:
+            self.register_protocol_handler()
 
-            desktop_file = applications_dir / "concerto.desktop"
-
-            # PyInstaller executable path
-            executable = Path(sys.executable).resolve()
-
-            # Escape paths for the Desktop Entry specification
-            def desktop_escape(value):
-                return (
-                    str(value)
-                    .replace("\\", "\\\\")
-                    .replace('"', '\\"')
-                    .replace("`", "\\`")
-                    .replace("$", "\\$")
-                )
-
-            desktop_content = f"""[Desktop Entry]
-                Name=Concerto
-                Comment=Concerto MBAACC Launcher
-                Type=Application
-                Exec="{desktop_escape(executable)}" %u
-                Terminal=false
-                Categories=Game;
-                MimeType=x-scheme-handler/concerto;
-                """
-
-            desktop_file.write_text(desktop_content)
-
-            subprocess.run(
-                [
-                    "xdg-mime",
-                    "default",
-                    "concerto.desktop",
-                    "x-scheme-handler/concerto"
-                ],
-                check=True
-            )
-
-        except Exception as e:
-            self.MainScreen.ids['welcome'].text = ui.lang.localize('TIP_CONCERTO_INVITES')
-            logging.warning(f'Concerto: failed to register concerto protocol handler: {e}')
-
-
-        logging.warning('Concerto: argv is %s' % sys.argv[0])
-        s = PATH
-        logging.warning('Concerto: PATH is %s' % s)
         #TODO integrity check all CCCaster essential assets
         if caster_config is None:
-            e.append(ui.lang.localize('ERR_CCCASTER_MISSING'))
+            errors.append(ui.lang.localize('ERR_CCCASTER_MISSING'))
         if game_config is None:
-            e.append(ui.lang.localize('ERR_SYSDATA_MISSING'))
-        if e != []:
+            errors.append(ui.lang.localize('ERR_SYSDATA_MISSING'))
+        if errors:
             self.sound.muted = True
-            e.append(ui.lang.localize('ERR_FIX_ISSUES'))
-            self.MainScreen.error_message(e,fatal=True)
+            errors.append(ui.lang.localize('ERR_FIX_ISSUES'))
+            self.MainScreen.error_message(errors, fatal=True)
+            return
         else:
             #if all is well, start loading in user options
             if app_config['settings']['mute_bgm'] == '1':
@@ -148,28 +136,72 @@ class Concerto(App):
 
             self.sound.mute_alerts = app_config['settings']['mute_alerts'] == '1'
             self.player_name = caster_config['settings']['displayName']
-        # Execute launch params
-        if len(sys.argv) > 1:
-            deeplink = urllib.parse.unquote(sys.argv[1])
-            params = deeplink.replace('concerto://', '').rstrip('/').split('/', 1)
-            #params = sys.argv[1].replace('concerto://', '').rstrip('/').split(':', 1)
-            if params[0] == 'lobby':
-                check = self.OnlineScreen.online_login()
-                if check != []:
-                    self.OnlineScreen.error_message(check)
-                else:
-                    self.LobbyList.join(code=params[1])
-            elif params[0] == 'connect':
-                self.OnlineScreen.join(ip=params[1])
-            elif params[0] == 'watch':
-                self.OnlineScreen.watch(ip=params[1])
+        # Start monitoring only after all screens and settings are initialized.
+        threading.Thread(target=self.checkPop, daemon=True).start()
+
+        # Only concerto:// arguments are deep links; a source game path is not.
+        deeplink = next(
+            (arg for arg in sys.argv[1:] if arg.lower().startswith('concerto://')),
+            None
+        )
+        if deeplink:
+            Clock.schedule_once(lambda dt: self.handle_deeplink(deeplink), 0)
+
+    def handle_deeplink(self, deeplink):
+        params = urllib.parse.unquote(deeplink[len('concerto://'):]).rstrip('/').split('/', 1)
+        if len(params) != 2 or not params[1]:
+            logging.warning('Concerto: invalid deep link %s', deeplink)
+            return
+        action, value = params
+        if action == 'lobby':
+            check = self.OnlineScreen.online_login()
+            if check:
+                self.OnlineScreen.error_message(check)
+            else:
+                self.LobbyList.join(code=value)
+        elif action == 'connect':
+            self.OnlineScreen.join(ip=value)
+        elif action == 'watch':
+            self.OnlineScreen.watch(ip=value)
+
+    def register_protocol_handler(self):
+        try:
+            applications_dir = Path.home() / '.local/share/applications'
+            applications_dir.mkdir(parents=True, exist_ok=True)
+            desktop_file = applications_dir / 'concerto.desktop'
+
+            # Escape the executable path for a Desktop Entry Exec argument.
+            executable = str(Path(sys.executable).resolve())
+            executable = (executable.replace('%', '%%')
+                          .replace(chr(92), chr(92) * 4)
+                          .replace('"', chr(92) * 2 + '"')
+                          .replace('`', chr(92) * 2 + '`')
+                          .replace('$', chr(92) * 2 + '$'))
+            desktop_content = (
+                '[Desktop Entry]\n'
+                'Name=Concerto\n'
+                'Comment=Concerto MBAACC Launcher\n'
+                'Type=Application\n'
+                f'Exec="{executable}" %u\n'
+                'Terminal=false\n'
+                'Categories=Game;\n'
+                'MimeType=x-scheme-handler/concerto;\n'
+            )
+            desktop_file.write_text(desktop_content, encoding='utf-8')
+            subprocess.run(
+                ['xdg-mime', 'default', 'concerto.desktop', 'x-scheme-handler/concerto'],
+                check=True, timeout=5
+            )
+        except Exception as exc:
+            self.MainScreen.ids['welcome'].text = ui.lang.localize('TIP_CONCERTO_INVITES')
+            logging.warning('Concerto: failed to register protocol handler: %s', exc)
 
     def on_stop(self,*args):
+        self._monitor_stop.set()
         self.game.kill_caster()
         if self.LobbyScreen.code != None:
             self.LobbyScreen.exit()
-        if self.discord is True:
-            presence.close()
+        # Discord Rich Presence is not enabled in this Linux port.
 
     def lobby_button(self, *args):
         for i in self.sm.screens:
@@ -202,47 +234,95 @@ class Concerto(App):
     def switch_to_main(self, *args):
         self.sm.current = 'Main'
 
+    @staticmethod
+    def _game_is_running():
+        """Recognize MBAA.exe under Wine CLI"""
+        def executable_name(value):
+            return value.replace(chr(92), '/').rsplit('/', 1)[-1].lower()
+
+        for process in psutil.process_iter(['pid', 'name', 'cmdline']):
+            try:
+                if process.info['pid'] == os.getpid():
+                    continue
+                name = executable_name(process.info['name'] or '')
+                args = process.info['cmdline'] or []
+                if name == 'mbaa.exe':
+                    return True
+                if args and executable_name(args[0]) == 'mbaa.exe':
+                    return True
+                if name.startswith('wine') and any(
+                    executable_name(arg) == 'mbaa.exe' for arg in args[1:]
+                ):
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return False
+
     def checkPop(self, *args):
-        while True:
-            if self.game.aproc != None:
-                if self.game.aproc.isalive():
-                    if self.game.offline is True:
-                        cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
-                        task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
-                        try:
-                            task_data.replace("\"", "").split(",")[1]
-                        except IndexError:
-                            self.game.kill_caster()
-                else:
-                    if self.OnlineScreen.active_pop != None:
-                        self.OnlineScreen.active_pop.dismiss()
-                        self.OnlineScreen.active_pop = None
-                    if self.LobbyScreen.active_pop != None:
-                        self.LobbyScreen.active_pop.dismiss()
-                        self.LobbyScreen.active_pop = None
-                        self.LobbyScreen.challenge_id = None
-                        self.LobbyScreen.challenge_name = None
-                        r = {
-                            'action': 'end',
-                            'p': self.LobbyScreen.player_id,
-                            'id': self.LobbyScreen.code,
-                            'secret': self.LobbyScreen.secret
-                        }
-                        requests.get(url=LOBBYURL, params=r).json()
-                    self.game.kill_caster()    
-            if hasattr(self,'sound'):
-                cmd = f"""tasklist /FI "IMAGENAME eq mbaa.exe" /FO CSV /NH"""
-                task_data = subprocess.check_output(cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("UTF8","ignore")
-                try:
-                    task_data.replace("\"", "").split(",")[1]
-                except IndexError:
-                    if self.sound.bgm.state == 'stop':
-                        self.sound.cut_bgm()
-                else:
-                    if self.sound.bgm.state == 'play':
-                        self.sound.cut_bgm()              
-            time.sleep(1)
-                    
+        """Monitor the game process without Windows-only tasklist calls."""
+        while not self._monitor_stop.is_set():
+            try:
+                game_running = self._game_is_running()
+                proc = self.game.aproc
+
+                if proc is not None:
+                    if proc.isalive():
+                        if self.game.offline and not game_running:
+                            if self.game.aproc is proc:
+                                self.game.kill_caster()
+                    else:
+                        Clock.schedule_once(
+                            lambda dt, p=proc: self._caster_finished(p), 0
+                        )
+
+                Clock.schedule_once(
+                    lambda dt, running=game_running: self._update_bgm(running), 0
+                )
+            except Exception:
+                logging.exception('Concerto: process monitor failed')
+            self._monitor_stop.wait(1)
+
+    def _caster_finished(self, proc):
+        if self._monitor_stop.is_set() or self.game.aproc is not proc:
+            return
+        if self.OnlineScreen.active_pop is not None:
+            self.OnlineScreen.active_pop.dismiss()
+            self.OnlineScreen.active_pop = None
+
+        if self.LobbyScreen.active_pop is not None:
+            self.LobbyScreen.active_pop.dismiss()
+            self.LobbyScreen.active_pop = None
+            self.LobbyScreen.challenge_id = None
+            self.LobbyScreen.challenge_name = None
+            params = {
+                'action': 'end',
+                'p': self.LobbyScreen.player_id,
+                'id': self.LobbyScreen.code,
+                'secret': self.LobbyScreen.secret
+            }
+            threading.Thread(
+                target=self._notify_lobby_end, args=(params,), daemon=True
+            ).start()
+        self.game.kill_caster()
+
+    @staticmethod
+    def _notify_lobby_end(params):
+        try:
+            requests.get(url=LOBBYURL, params=params, timeout=10)
+        except requests.RequestException:
+            logging.exception('Concerto: could not notify lobby of match end')
+
+    def _update_bgm(self, game_running):
+        if self._monitor_stop.is_set() or not hasattr(self, 'sound'):
+            return
+        if not self.sound.bgm:
+            return
+        if game_running and self.sound.bgm.state == 'play':
+            self.sound.cut_bgm()
+        elif not game_running and self.sound.bgm.state == 'stop':
+            self.sound.cut_bgm()
+
+
 def run():
     CApp = Concerto()
     CApp.run()

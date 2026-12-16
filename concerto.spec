@@ -1,14 +1,29 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs
+)
 
 block_cipher = None
 
 project_dir = Path(SPECPATH)
 
 # Collect Kivy dependencies, resources and hidden imports.
-kivy_datas, kivy_binaries, kivy_hiddenimports = collect_all('kivy')
+kivy_datas = collect_data_files('kivy')
+kivy_binaries = collect_dynamic_libs('kivy')
+
+kivy_hiddenimports = [
+    'kivy.core.window.window_sdl2',
+    'kivy.core.audio.audio_sdl2',
+    'kivy.core.text.text_sdl2',
+    'kivy.core.image.img_sdl2',
+    'kivy.graphics',
+    'kivy.graphics.cgl_backend',
+    'kivy.graphics.cgl_backend.cgl_sdl2',
+    'kivy.graphics.cgl_backend.cgl_gl'
+]
 
 # Application resources.
 app_datas = [

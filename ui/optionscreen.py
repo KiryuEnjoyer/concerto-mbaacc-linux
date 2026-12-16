@@ -72,7 +72,7 @@ class OptionScreen(ConcertoScreen):
         if self.ids['display_name'].text.strip() == '':
             error_check.append(ui.lang.localize("ERR_NO_NAME"))
         if error_check == []:
-            with open(PATH + 'cccaster\\config.ini', 'r') as f:
+            with open(game_path('cccaster', 'config.ini'), 'r') as f:
                 config_file = f.readlines()
                 n = 0
                 for i in config_file:
@@ -117,15 +117,15 @@ class OptionScreen(ConcertoScreen):
                         else:
                             config_file[n] = "autoCheckUpdates=0\n"
                     n += 1
-                out = open(PATH + 'cccaster\\config.ini','w')
+                out = open(game_path('cccaster', 'config.ini'),'w')
                 out.writelines(config_file)
                 out.close()
                 f.close()
-            with open(PATH + 'cccaster\\config.ini', 'r') as f:
+            with open(game_path('cccaster', 'config.ini'), 'r') as f:
                 config_string = '[settings]\n' + f.read()
             caster_config.read_string(config_string)
 
-            with open(PATH + 'concerto.ini', 'r') as f:
+            with open(game_path('concerto.ini'), 'r') as f:
                 config_file = f.readlines()
                 n = 0
                 for i in config_file:
@@ -172,15 +172,15 @@ class OptionScreen(ConcertoScreen):
                         else:
                             config_file[n] = "write_scores=0\n"
                     n += 1
-                out = open(PATH + 'concerto.ini','w')
+                out = open(game_path('concerto.ini'),'w')
                 out.writelines(config_file)
                 out.close()
                 f.close()
-            with open(PATH + 'concerto.ini', 'r') as f:
+            with open(game_path('concerto.ini'), 'r') as f:
                 config_string = f.read()
             app_config.read_string(config_string)
 
-            with open(PATH + '\\System\\_App.ini', 'r') as f:
+            with open(SYSTEM_INI, 'r') as f:
                 config_file = f.readlines()
                 n = 0
                 for i in config_file:
@@ -191,11 +191,11 @@ class OptionScreen(ConcertoScreen):
                     elif "Windowed" in i:
                         config_file[n] = "Windowed= %s\n" % ('0' if self.ids['fullscreen'].active is True else '1')
                     n += 1
-                out = open(PATH + '\\System\\_App.ini','w')
+                out = open(SYSTEM_INI,'w')
                 out.writelines(config_file)
                 out.close()
                 f.close()
-            with open(PATH + '\\System\\_App.ini', 'r') as f:
+            with open(SYSTEM_INI, 'r') as f:
                 config_string = f.read()
             system_config.read_string(config_string)
 

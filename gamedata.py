@@ -1,8 +1,12 @@
 import os
 import struct
 
-from config import PATH, caster_config
+from config import PATH, caster_config, SYSTEM_DIR
 
+GAME_DATA_FILE = os.path.join(
+    SYSTEM_DIR,
+    '_AAGameData.dat'
+)
 
 # Loads Melty Blood's _AAGameData.dat into a list of integer values, 'game_config'
 # These are the indices of the values in game_config that we care about.
@@ -19,8 +23,8 @@ class indexes:
 
 game_config = None
 
-if os.path.exists(PATH + 'system\_AAGameData.dat'):
-    with open(PATH + 'system\_AAGameData.dat', mode='rb') as f:
+if os.path.exists(GAME_DATA_FILE):
+    with open(GAME_DATA_FILE, mode='rb') as f:
         game_data_file = f.read()
         game_config_tuple = struct.unpack("i" * (len(game_data_file) // 4),
                                           game_data_file)  # Load as sequential 4 byte integers
@@ -36,7 +40,7 @@ if not os.path.exists(PATH + 'ReplayVS'):
 # Ideally call this before running the game so the replay save option is correct.
 def save_config():
     if game_config is not None:
-        with open(PATH + 'system\_AAGameData.dat', mode='wb') as f:
+        with open(GAME_DATA_FILE, mode='wb') as f:
             game_data_file = struct.pack("i" * len(game_config), *game_config)
             f.write(game_data_file)
             f.close()
