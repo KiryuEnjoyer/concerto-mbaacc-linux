@@ -1,13 +1,4 @@
 # Copyright (c) 2021 Shiburizu. Licensed under the MIT License (see LICENSE).
-import faulthandler
-
-faulthandler.enable()
-
-faulthandler.dump_traceback_later(
-    10,
-    repeat=True
-)
-
 import sys
 from config import *  # App config functions
 from gamedata import *

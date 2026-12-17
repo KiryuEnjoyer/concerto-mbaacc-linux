@@ -111,23 +111,91 @@ regex_spec_names = r'Spectating\s+(versus|training)\s+mode\s+\((\d+)\s+delay,\s+
 regex_network_delay = r'Network\s+delay:\s+(\d+)' #1: network delay
 regex_ping = r'Ping:\s+(\d+.\d+)\s+ms' #1 ping value
 regex_game_mode = r'\s+(Versus)\s+mode,\s+each\s+game\s+is\s+(\d+)\s+rounds|(Training)\s+mode' #1: mode, #2: rounds
-regex_connected_to_player = r'(?:Connected|Conected)\s+to\s+(.+)(?:Versus|Training)' #1: player name (host)
-regex_player_connected = r'(.+)\s+(?:connected|conected)\s+(?:Versus|Training)' #1: player name (guest)
+regex_connected_to_player = (
+    r'(?mi)^[ \t]*(?:Connected|Conected)[ \t]+to[ \t]+'
+    r'([^\r\n]+?)'
+    r'(?=[ \t]*(?:$|\n)|[ \t]+(?:Versus|Training)\b)'
+)
+regex_player_connected = (
+    r'(?mi)^[ \t]*([^\r\n]+?)[ \t]+'
+    r'(?:connected|conected)'
+    r'(?=[ \t]*(?:$|\n)|[ \t]+(?:Versus|Training)\b)'
+)
 regex_rollback_frames = r'Enter\s+max\s+frames\s+of\s+(?:rolback|rollback):\s+(\d+)' #1: rollback frames
 
 TUI_JUNK = ["\x08", "*", "0;", "19G", "\x1b[", "0;30;8m", "38m", "CCCaster 3.1", "[1] Lobby","[2] Matchmaking","[0] Cancel","[1] Netplay", "[2] Spectate", "[3] Broadcast", "[4] Offline", "[5] Server", "[6] Controls", "[7] Settings", "[8] Update", "[9] Results", "[0] Quit"]
 
-def clean_output(read,tui=False):
-    dirty_read = re.sub(ansi_escape,'', read)
-    if tui == True:
+# def clean_output(read,tui=False):
+#     dirty_read = re.sub(ansi_escape,'', read)
+#     if tui == True:
+#         for j in TUI_JUNK:
+#             dirty_read = dirty_read.replace(j,'')
+#     clean_read = ""
+#     for i in dirty_read.split():
+#         bit = i.replace('*','').strip()
+#         if bit != '':
+#             clean_read += bit + " "
+#     return clean_read.strip()
+
+def clean_output(read, tui=False, preserve_lines=False):
+
+    # Remove terminal title sequences (OSC)
+    read = re.sub(
+        r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)',
+        '\n',
+        read
+    )
+
+    # Preserve boundaries between CCCaster console rows
+    read = re.sub(
+        r'\x1b\[\d+;\d+[Hf]',
+        '\n',
+        read
+    )
+
+    # Remove remaining ANSI escape sequences
+    read = ansi_escape.sub('', read)
+
+    # Remove console control characters
+    read = read.replace('\x08', '')
+    read = read.replace('\x07', '')
+    read = read.replace('\x00', '')
+
+    if tui:
         for j in TUI_JUNK:
-            dirty_read = dirty_read.replace(j,'')
-    clean_read = ""
-    for i in dirty_read.split():
-        bit = i.replace('*','').strip()
-        if bit != '':
-            clean_read += bit + " "
-    return clean_read.strip()
+            read = read.replace(j, '')
+
+    lines = []
+
+    for line in read.splitlines():
+
+        line = line.strip()
+
+        # Remove Wine diagnostic messages
+        if re.match(
+            r'^(?:[0-9a-f]+:){1,2}(?:fixme|warn|err|trace):',
+            line,
+            re.IGNORECASE
+        ):
+            continue
+
+        # Remove RADV Vulkan warning
+        if line.lower().startswith('warning: radv'):
+            continue
+
+        # Remove CCCaster decorative borders
+        line = line.replace('*', ' ')
+
+        # Normalise whitespace
+        line = ' '.join(line.split())
+
+        if line:
+            lines.append(line)
+
+    if preserve_lines:
+        return '\n'.join(lines)
+
+    return ' '.join(lines)
 
 def pick_last(pattern,read):
     res = re.findall(pattern,read)
@@ -323,7 +391,6 @@ class Caster():
 
     def drain_caster_output(self, proc):
         """Drain remaining Wine/CCCaster output after menu automation ends."""
-        logging.info("Started CCCaster output reader (PID %s)", proc.pid)
         try:
             # Do not drop output just because the original Wine process exits.
             # A child may still hold the PTY open; stop on EOF or after the
@@ -370,16 +437,16 @@ class Caster():
                 ready, _, _ = select.select([proc.fileno()], [], [], 0.5)
                 if ready:
                     chunk = proc.read(4096)
-                logging.info("CCCaster RAW [%s]: %r", proc.pid, chunk)
-
                     if chunk:
                         yield chunk
         except (EOFError, OSError, ValueError) as exc:
             logging.debug("CCCaster menu reader closed: %s", exc)
 
     def get_wine_environment(self):
-        """Wine is a system executable, not part of the PyInstaller bundle."""
         env = os.environ.copy()
+
+        env.setdefault('WINEDEBUG', '-all')
+
         if getattr(sys, 'frozen', False):
             original = env.pop('LD_LIBRARY_PATH_ORIG', None)
             if original is None:
@@ -398,7 +465,6 @@ class Caster():
         # The Windows console can emit characters that are not valid UTF-8.
         # Keep the reader alive rather than losing the entire process on one.
         proc.decoder.errors = 'replace'
-        logging.info("PTY process PID: %s", proc.pid)
         return proc
 
     def spawn_caster(self, *args):
@@ -576,8 +642,9 @@ class Caster():
                 popup.modal_txt.text = base_dialog[0] + "\n" + status
 
         def parse():
-            text = clean_output(buffer)
+            text = clean_output(buffer, preserve_lines=True)
             session_info = get_session_info(text)
+
             if session_info['role'] == 'error':
                 if self.aproc is proc:
                     self.kill_caster()
